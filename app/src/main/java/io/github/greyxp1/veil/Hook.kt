@@ -1,0 +1,293 @@
+package io.github.greyxp1.veil
+
+import android.app.AndroidAppHelper
+import android.database.Cursor
+import android.database.MatrixCursor
+import android.database.MergeCursor
+import android.database.sqlite.SQLiteQueryBuilder
+import android.os.Binder
+import android.os.Bundle
+import android.os.CancellationSignal
+import android.os.SystemClock
+import android.provider.CloudMediaProviderContract
+import android.provider.MediaStore
+import de.robv.android.xposed.IXposedHookLoadPackage
+import de.robv.android.xposed.XC_MethodHook
+import de.robv.android.xposed.XSharedPreferences
+import de.robv.android.xposed.XposedBridge
+import de.robv.android.xposed.XposedHelpers
+import de.robv.android.xposed.callbacks.XC_LoadPackage
+import java.util.concurrent.Executors
+
+private const val PKG = "com.google.android.providers.media.module"
+private const val PICKER = "com.android.providers.media.photopicker"
+private const val DEVICE_FOLDERS = "com.android.providers.media.MEDIA_CATEGORY_TYPE_DEVICE_FOLDERS"
+private const val SUGGESTION_ALBUM = "com.android.providers.media.SEARCH_SUGGESTION_ALBUM"
+private const val SET_PREFIX = "veil/"
+
+/** Query classes that feed the main grid, its scrubber and the merged Videos album. */
+private val GRID_QUERIES = setOf("MediaQuery", "MediaPageKeyQuery", "MediaPageKeyListQuery", "VideoMediaQuery")
+    .map { "$PICKER.v2.model.$it" }.toSet()
+
+private const val ROWS_TTL_MS = 15_000L
+private const val SUGGESTION_LIMIT = 10
+
+private fun log(msg: String, t: Throwable? = null) {
+    XposedBridge.log("Veil: $msg")
+    t?.let(XposedBridge::log)
+}
+
+/** Every callback runs in MediaProvider, so any failure leaves the stock behaviour untouched. */
+private inline fun guard(what: String, block: () -> Unit) {
+    try {
+        block()
+    } catch (t: Throwable) {
+        log("$what failed", t)
+    }
+}
+
+private class State(
+    val rows: List<Media>,
+    val folders: Map<String, Folder>,
+    val hidden: List<String>,
+    val pinned: List<Folder>,
+) {
+    /** WHERE clause per table name, built once per state. */
+    val hideClauses = HashMap<String, String?>()
+
+    fun hideClause(column: String) = synchronized(hideClauses) {
+        hideClauses.getOrPut(column) {
+            if (hidden.isEmpty()) return@getOrPut null
+            val ids = rows.filter { row -> hidden.any { row.path.isUnder(it) } }
+            if (ids.isEmpty()) null
+            else ids.joinToString(",", "($column IS NULL OR $column NOT IN (", "))") { "'${it.id}'" }
+        }
+    }
+
+    fun folder(path: String) = folders[path.lowercase()]
+}
+
+private object Store {
+    private val prefs = XSharedPreferences("io.github.greyxp1.veil", PREFS)
+    private val executor = Executors.newSingleThreadExecutor()
+    private var rows: List<Media>? = null
+    private var rowsAt = 0L
+    private var refreshing = false
+    private var state: State? = null
+
+    /** Returns current folders and settings, rescanning MediaStore in the background once they get stale. */
+    @Synchronized
+    fun get(): State {
+        var dirty = false
+        if (prefs.hasFileChanged()) {
+            prefs.reload()
+            dirty = true
+        }
+        val now = SystemClock.elapsedRealtime()
+        if (rows == null) {
+            rows = scan()
+            rowsAt = now
+            dirty = true
+        } else if (now - rowsAt > ROWS_TTL_MS && !refreshing) {
+            refreshing = true
+            executor.execute {
+                val fresh = runCatching { scan() }.onFailure { log("scan failed", it) }.getOrNull()
+                synchronized(this) {
+                    refreshing = false
+                    rowsAt = SystemClock.elapsedRealtime()
+                    if (fresh != null) {
+                        rows = fresh
+                        state = null
+                    }
+                }
+            }
+        }
+        if (dirty) state = null
+        return state ?: build(rows!!).also { state = it }
+    }
+
+    private fun build(rows: List<Media>): State {
+        val folders = buildFolders(rows)
+        val pinned = parsePaths(prefs.getString(KEY_PINNED, null)).mapNotNull { folders[it.lowercase()] }
+        return State(rows, folders, parsePaths(prefs.getString(KEY_HIDDEN, null)), pinned)
+    }
+
+    private fun scan(): List<Media> {
+        val token = Binder.clearCallingIdentity()
+        try {
+            return queryMedia(AndroidAppHelper.currentApplication().contentResolver)
+        } finally {
+            Binder.restoreCallingIdentity(token)
+        }
+    }
+}
+
+class Hook : IXposedHookLoadPackage {
+    override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
+        if (lpparam.packageName != PKG || lpparam.processName != PKG) return
+        val cl = lpparam.classLoader
+        guard("hiding hook") { hookHiding(cl) }
+        guard("pin hooks") { hookPins(cl) }
+        guard("search hooks") { hookSearch(cl) }
+    }
+
+    /** Drops hidden folders from the grid by appending a local_id filter to its picker.db queries. */
+    private fun hookHiding(cl: ClassLoader) {
+        val projection = XposedHelpers.findClass("$PICKER.v2.sqlite.MediaProjection", cl)
+        XposedHelpers.findAndHookMethod(
+            "$PICKER.v2.model.MediaQuery", cl, "addWhereClause",
+            "$PICKER.v2.sqlite.SelectSQLiteQueryBuilder", "$PICKER.v2.sqlite.PickerSQLConstants\$Table",
+            String::class.java, String::class.java, Boolean::class.javaPrimitiveType,
+            object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) = guard("hiding") {
+                    if (param.thisObject.javaClass.name !in GRID_QUERIES || param.throwable != null) return@guard
+                    val column = XposedHelpers.callStaticMethod(projection, "prependTableName", param.args[1], "local_id") as String
+                    val clause = Store.get().hideClause(column) ?: return@guard
+                    XposedHelpers.callMethod(param.args[0], "appendWhereStandalone", clause)
+                }
+            },
+        )
+    }
+
+    /** Puts pinned folders first in Device folders and resolves their synthetic media set ids. */
+    private fun hookPins(cl: ClassLoader) {
+        val facade = "$PICKER.data.ExternalDbFacade"
+        XposedHelpers.findAndHookMethod(
+            facade, cl, "queryMediaSets",
+            String::class.java, Array<String>::class.java, Int::class.javaPrimitiveType, String::class.java,
+            "com.android.providers.media.ConfigStore",
+            object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) = guard("pinning") {
+                    if (param.args[0] != DEVICE_FOLDERS || param.args[3] != null) return@guard
+                    val original = param.result as? Cursor ?: return@guard
+                    val pinned = Store.get().pinned
+                    if (pinned.isEmpty()) return@guard
+                    param.result = withPinned(original, pinned)
+                }
+            },
+        )
+        XposedHelpers.findAndHookMethod(
+            facade, cl, "appendWhereForMediaSets",
+            SQLiteQueryBuilder::class.java, String::class.java, Array<String>::class.java,
+            object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) = guard("pinned folder query") {
+                    val path = (param.args[1] as? String)?.substringAfter(':')?.takeIf { it.startsWith(SET_PREFIX) }
+                        ?.removePrefix(SET_PREFIX) ?: return@guard
+                    @Suppress("UNCHECKED_CAST")
+                    val args = XposedBridge.invokeOriginalMethod(param.method, null, arrayOf(param.args[0], null, param.args[2]))
+                        as MutableList<String>
+                    (param.args[0] as SQLiteQueryBuilder).appendWhereStandalone("relative_path LIKE ? ESCAPE '\\'")
+                    args += escapeLike(path) + "%"
+                    param.result = args
+                }
+            },
+        )
+    }
+
+    private fun withPinned(original: Cursor, pinned: List<Folder>): Cursor {
+        val columns = original.columnNames
+        val top = MatrixCursor(columns)
+        for (folder in pinned) {
+            top.addRow(columns.map {
+                when (it) {
+                    "id" -> "$DEVICE_FOLDERS:$SET_PREFIX${folder.path}"
+                    "display_name" -> folder.name
+                    "media_count" -> folder.count
+                    "media_cover_id" -> folder.cover.toString()
+                    "date_taken_millis" -> folder.date
+                    else -> null
+                }
+            })
+        }
+        // Pinned folders replace their regular entry, keeping the original paging extras.
+        val skip = pinned.mapNotNull { f -> f.bucket?.let { "$DEVICE_FOLDERS:$it" } }.toSet()
+        val rest = MatrixCursor(columns)
+        val idIndex = original.getColumnIndex("id")
+        original.use {
+            while (it.moveToNext()) {
+                if (idIndex >= 0 && it.getString(idIndex) in skip) continue
+                rest.addRow(columns.indices.map { i -> value(it, i) })
+            }
+        }
+        return MergeCursor(arrayOf(top, rest)).apply { extras = original.extras }
+    }
+
+    /** Adds folder suggestions to the local provider and answers searches for them. */
+    private fun hookSearch(cl: ClassLoader) {
+        val provider = XposedHelpers.findClass("$PICKER.PhotoPickerProvider", cl)
+        // AOSP's default local search service reports no semantic search, which hides the search bar
+        // entirely unless a cloud provider offers search.
+        XposedHelpers.findAndHookMethod(
+            provider, "onGetCapabilities",
+            object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) = guard("search capability") {
+                    val caps = param.result as? CloudMediaProviderContract.Capabilities ?: return@guard
+                    if (caps.isSearchEnabled) return@guard
+                    param.result = CloudMediaProviderContract.Capabilities.Builder()
+                        .setSearchEnabled(true)
+                        .setMediaCategoriesEnabled(caps.isMediaCategoriesEnabled)
+                        .build()
+                }
+            },
+        )
+        XposedHelpers.findAndHookMethod(
+            provider, "onQuerySearchSuggestions",
+            String::class.java, Bundle::class.java, CancellationSignal::class.java,
+            object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) = guard("suggestions") {
+                    val original = param.result as? Cursor ?: return@guard
+                    val ours = suggestions(param.args[0] as String?)
+                    if (ours.count > 0) param.result = MergeCursor(arrayOf(ours, original))
+                }
+            },
+        )
+        XposedHelpers.findAndHookMethod(
+            "android.provider.CloudMediaProvider", cl, "onSearchMedia",
+            String::class.java, String::class.java, Bundle::class.java, CancellationSignal::class.java,
+            object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) = guard("folder search") {
+                    if (!provider.isInstance(param.thisObject)) return@guard
+                    val path = (param.args[0] as? String)?.takeIf { it.startsWith(SET_PREFIX) }?.removePrefix(SET_PREFIX) ?: return@guard
+                    val result = MatrixCursor(arrayOf("id", "media_store_uri"))
+                    for (row in Store.get().rows) {
+                        if (row.path.isUnder(path)) {
+                            result.addRow(arrayOf(row.id.toString(), MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL, row.id).toString()))
+                        }
+                    }
+                    param.result = result
+                }
+            },
+        )
+    }
+
+    private fun suggestions(prefix: String?): Cursor {
+        val state = Store.get()
+        val query = prefix.orEmpty().trim()
+        val matches = if (query.isEmpty()) {
+            state.pinned
+        } else {
+            state.folders.values
+                .filter { it.name.contains(query, ignoreCase = true) }
+                .sortedWith(
+                    compareByDescending<Folder> { it in state.pinned }
+                        .thenByDescending { it.name.startsWith(query, ignoreCase = true) }
+                        .thenByDescending { it.count },
+                )
+        }
+        val cursor = MatrixCursor(arrayOf("media_set_id", "display_text", "type", "media_cover_id"))
+        for (folder in matches.take(SUGGESTION_LIMIT)) {
+            cursor.addRow(arrayOf(SET_PREFIX + folder.path, folder.name, SUGGESTION_ALBUM, folder.cover.toString()))
+        }
+        return cursor
+    }
+}
+
+private fun value(c: Cursor, i: Int): Any? = when (c.getType(i)) {
+    Cursor.FIELD_TYPE_INTEGER -> c.getLong(i)
+    Cursor.FIELD_TYPE_FLOAT -> c.getDouble(i)
+    Cursor.FIELD_TYPE_STRING -> c.getString(i)
+    Cursor.FIELD_TYPE_BLOB -> c.getBlob(i)
+    else -> null
+}
+
+private fun escapeLike(s: String) = s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")

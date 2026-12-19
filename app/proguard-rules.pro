@@ -1,0 +1,1 @@
+-keep class io.github.greyxp1.veil.Hook { *; }
