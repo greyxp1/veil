@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.graphics.Typeface
 import android.os.Bundle
 import android.text.Editable
+import android.text.InputType
 import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
@@ -48,18 +49,19 @@ class MainActivity : Activity() {
         hidden += parsePaths(prefs.getString(KEY_HIDDEN, null))
         pinned += parsePaths(prefs.getString(KEY_PINNED, null))
 
-        root.addView(EditText(this).apply {
-            hint = "Search folders"
-            isSingleLine = true
-            addTextChangedListener(object : TextWatcher {
-                override fun afterTextChanged(s: Editable) {
-                    filter = s.toString().trim()
-                    refresh()
-                }
-                override fun beforeTextChanged(s: CharSequence, start: Int, count: Int, after: Int) {}
-                override fun onTextChanged(s: CharSequence, start: Int, before: Int, count: Int) {}
-            })
-        }, LinearLayout.LayoutParams(-1, -2).apply { setMargins(dp(12), dp(8), dp(12), 0) })
+        val immich = immich()
+        for ((key, label, variation) in listOf(
+            Triple(KEY_SERVER, "Immich server URL", InputType.TYPE_TEXT_VARIATION_URI),
+            Triple(KEY_API_KEY, "Immich API key", InputType.TYPE_TEXT_VARIATION_PASSWORD),
+        )) {
+            root.addView(field(label, InputType.TYPE_CLASS_TEXT or variation) {
+                saveImmich(key, it)
+            }.apply { setText(immich.getProperty(key)) }, fieldParams())
+        }
+        root.addView(field("Search folders", InputType.TYPE_CLASS_TEXT) {
+            filter = it
+            refresh()
+        }, fieldParams())
         root.addView(ListView(this).apply { adapter = this@MainActivity.adapter }, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(root)
 
@@ -105,6 +107,18 @@ class MainActivity : Activity() {
         pinned.add(to, pinned.removeAt(from))
         save()
     }
+
+    private fun field(label: String, type: Int, onChange: (String) -> Unit) = EditText(this).apply {
+        hint = label
+        inputType = type
+        addTextChangedListener(object : TextWatcher {
+            override fun afterTextChanged(s: Editable) = onChange(s.toString().trim())
+            override fun beforeTextChanged(s: CharSequence, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence, start: Int, before: Int, count: Int) {}
+        })
+    }
+
+    private fun fieldParams() = LinearLayout.LayoutParams(-1, -2).apply { setMargins(dp(12), dp(8), dp(12), 0) }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 

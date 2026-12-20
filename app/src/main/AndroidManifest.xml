@@ -3,12 +3,13 @@
 
     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
     <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+    <uses-permission android:name="android.permission.INTERNET" />
 
     <application
         android:label="Veil"
         android:theme="@android:style/Theme.DeviceDefault.DayNight">
         <meta-data android:name="xposedmodule" android:value="true" />
-        <meta-data android:name="xposeddescription" android:value="Hides folders from the photo picker grid, pins folders and adds folder search" />
+        <meta-data android:name="xposeddescription" android:value="Hides folders from the photo picker grid, pins folders and adds folder and Immich search" />
         <meta-data android:name="xposedminversion" android:value="93" />
         <meta-data android:name="xposedsharedprefs" android:value="true" />
         <meta-data android:name="xposedscope" android:resource="@array/scope" />
@@ -22,5 +23,12 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- Only MediaProvider and other privileged system apps hold WRITE_MEDIA_STORAGE. -->
+        <provider
+            android:name=".SearchProvider"
+            android:authorities="io.github.greyxp1.veil.search"
+            android:exported="true"
+            android:readPermission="android.permission.WRITE_MEDIA_STORAGE" />
     </application>
 </manifest>

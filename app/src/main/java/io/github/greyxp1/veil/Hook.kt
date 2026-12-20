@@ -5,6 +5,7 @@ import android.database.Cursor
 import android.database.MatrixCursor
 import android.database.MergeCursor
 import android.database.sqlite.SQLiteQueryBuilder
+import android.net.Uri
 import android.os.Binder
 import android.os.Bundle
 import android.os.CancellationSignal
@@ -52,16 +53,28 @@ private class State(
     val hidden: List<String>,
     val pinned: List<Folder>,
 ) {
+    val hiddenIds by lazy { rows.filter { row -> hidden.any { row.path.isUnder(it) } }.mapTo(HashSet()) { it.id } }
+
     /** WHERE clause per table name, built once per state. */
     val hideClauses = HashMap<String, String?>()
 
     fun hideClause(column: String) = synchronized(hideClauses) {
         hideClauses.getOrPut(column) {
-            if (hidden.isEmpty()) return@getOrPut null
-            val ids = rows.filter { row -> hidden.any { row.path.isUnder(it) } }
-            if (ids.isEmpty()) null
-            else ids.joinToString(",", "($column IS NULL OR $column NOT IN (", "))") { "'${it.id}'" }
+            if (hiddenIds.isEmpty()) null
+            else hiddenIds.joinToString(",", "($column IS NULL OR $column NOT IN (", "))") { "'$it'" }
         }
+    }
+
+    private val byFile by lazy { rows.associateBy { (it.path + it.name).lowercase() } }
+
+    /** Finds the row whose relative path is the longest suffix of a server path. */
+    fun match(serverPath: String): Media? {
+        var slash = serverPath.indexOf('/')
+        while (slash >= 0) {
+            byFile[serverPath.substring(slash + 1).lowercase()]?.let { return it }
+            slash = serverPath.indexOf('/', slash + 1)
+        }
+        return null
     }
 
     fun folder(path: String) = folders[path.lowercase()]
@@ -248,16 +261,47 @@ class Hook : IXposedHookLoadPackage {
                 override fun beforeHookedMethod(param: MethodHookParam) = guard("folder search") {
                     if (!provider.isInstance(param.thisObject)) return@guard
                     val path = (param.args[0] as? String)?.takeIf { it.startsWith(SET_PREFIX) }?.removePrefix(SET_PREFIX) ?: return@guard
-                    val result = MatrixCursor(arrayOf("id", "media_store_uri"))
-                    for (row in Store.get().rows) {
-                        if (row.path.isUnder(path)) {
-                            result.addRow(arrayOf(row.id.toString(), MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL, row.id).toString()))
-                        }
-                    }
-                    param.result = result
+                    param.result = searchResults(Store.get().rows.filter { it.path.isUnder(path) }.map { it.id })
                 }
             },
         )
+        // Typed text and text suggestions reach this overload.
+        XposedHelpers.findAndHookMethod(
+            provider, "onSearchMedia",
+            String::class.java, Bundle::class.java, CancellationSignal::class.java,
+            object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) = guard("text search") {
+                    val original = param.result as? Cursor ?: return@guard
+                    val state = Store.get()
+                    val ids = LinkedHashSet<Long>()
+                    // Immich returns a single page. The picker always sends a page token, which is null on the first page.
+                    if ((param.args[1] as Bundle?)?.getString(CloudMediaProviderContract.EXTRA_PAGE_TOKEN) == null) {
+                        immichSearch(param.args[0] as String, param.args[2] as CancellationSignal?).mapNotNullTo(ids) { state.match(it)?.id }
+                    }
+                    original.use {
+                        val idIndex = it.getColumnIndexOrThrow("id")
+                        while (it.moveToNext()) ids += it.getLong(idIndex)
+                    }
+                    ids -= state.hiddenIds
+                    param.result = searchResults(ids).apply { extras = original.extras }
+                }
+            },
+        )
+    }
+
+    private fun searchResults(ids: Collection<Long>) = MatrixCursor(arrayOf("id", "media_store_uri")).apply {
+        for (id in ids) addRow(arrayOf(id.toString(), MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL, id).toString()))
+    }
+
+    /** Asks Veil's own process for Immich matches, since MediaProvider cannot reach the network. */
+    private fun immichSearch(text: String, signal: CancellationSignal?): List<String> = try {
+        val uri = Uri.Builder().scheme("content").authority(SEARCH_AUTHORITY).appendQueryParameter("q", text).build()
+        AndroidAppHelper.currentApplication().contentResolver.query(uri, null, null, null, null, signal)?.use {
+            buildList { while (it.moveToNext()) add(it.getString(0)) }
+        }.orEmpty()
+    } catch (t: Throwable) {
+        log("Immich search failed", t)
+        emptyList()
     }
 
     private fun suggestions(prefix: String?): Cursor {
