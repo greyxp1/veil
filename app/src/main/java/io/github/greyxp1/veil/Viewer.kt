@@ -11,6 +11,7 @@ import android.graphics.ImageDecoder
 import android.graphics.drawable.AnimatedImageDrawable
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
+import android.media.MediaPlayer
 import android.os.CancellationSignal
 import android.util.Size
 import android.view.GestureDetector
@@ -32,20 +33,31 @@ class Viewer(private val activity: MainActivity, val source: Source, private var
     private val pages = MutableList(3) { Page() }
     private var offset = 0f
     private var dragging = false
+    private var pinched = false
     private var settling: ValueAnimator? = null
     private val current get() = pages[1]
     val media get() = source.items.getOrNull(index)
 
     private val scaler = ScaleGestureDetector(activity, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+        override fun onScaleBegin(d: ScaleGestureDetector): Boolean {
+            pinched = true
+            if (dragging) {
+                dragging = false
+                offset = 0f
+                place()
+            }
+            return true
+        }
+
         override fun onScale(d: ScaleGestureDetector) = true.also { current.zoom(d.scaleFactor, d.focusX, d.focusY) }
-    })
+    }).apply { isQuickScaleEnabled = false }
 
     private val gestures = GestureDetector(activity, object : GestureDetector.SimpleOnGestureListener() {
         override fun onDown(e: MotionEvent) = true
 
         override fun onScroll(e1: MotionEvent?, e2: MotionEvent, dx: Float, dy: Float): Boolean {
-            if (scaler.isInProgress || current.zoomed) {
-                current.pan(dx, dy)
+            if (scaler.isInProgress || pinched || current.zoomed) {
+                if (current.zoomed) current.pan(dx, dy)
             } else {
                 dragging = true
                 offset -= dx
@@ -55,13 +67,11 @@ class Viewer(private val activity: MainActivity, val source: Source, private var
         }
 
         override fun onFling(e1: MotionEvent?, e2: MotionEvent, vx: Float, vy: Float): Boolean {
-            if (dragging && abs(vx) > abs(vy)) settle(if (vx < 0) 1 else -1)
+            if (dragging && !pinched && abs(vx) > abs(vy)) settle(if (vx < 0) 1 else -1)
             return true
         }
 
-        override fun onDoubleTap(e: MotionEvent) = true.also { current.toggleZoom(e.x, e.y) }
-
-        override fun onSingleTapConfirmed(e: MotionEvent) = true.also {
+        override fun onSingleTapUp(e: MotionEvent) = true.also {
             activity.toggleChrome()
             current.controller?.show()
         }
@@ -136,7 +146,7 @@ class Viewer(private val activity: MainActivity, val source: Source, private var
                     offset = 0f
                     index += dir
                     if (dir > 0) pages.add(pages.removeAt(0)) else if (dir < 0) pages.add(0, pages.removeAt(2))
-                    pages.forEach { it.fit() }
+                    if (dir != 0) pages.forEach { it.fit() }
                     refresh()
                 }
             })
@@ -149,11 +159,29 @@ class Viewer(private val activity: MainActivity, val source: Source, private var
     override fun onInterceptTouchEvent(ev: MotionEvent) = true
 
     override fun onTouchEvent(ev: MotionEvent): Boolean {
-        if (ev.actionMasked == MotionEvent.ACTION_DOWN) settling?.end()
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+            settling?.end()
+            pinched = false
+        }
+        if (ev.pointerCount > 1) {
+            pinched = true
+            if (dragging) {
+                dragging = false
+                offset = 0f
+                place()
+            }
+        }
         scaler.onTouchEvent(ev)
         gestures.onTouchEvent(ev)
-        if (dragging && (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL)) {
-            settle(if (offset < -width / 4f) 1 else if (offset > width / 4f) -1 else 0)
+        if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) {
+            if (dragging && !pinched) {
+                settle(if (offset < -width / 4f) 1 else if (offset > width / 4f) -1 else 0)
+            } else if (dragging) {
+                dragging = false
+                offset = 0f
+                place()
+            }
+            pinched = false
         }
         return true
     }
@@ -221,10 +249,19 @@ class Viewer(private val activity: MainActivity, val source: Source, private var
             val controller = MediaController(activity).also { controller = it }
             video = VideoView(activity).apply {
                 setMediaController(controller)
+                setOnPreparedListener { mp ->
+                    image.visibility = GONE
+                    requestLayout()
+                    mp.setOnInfoListener { _, what, _ ->
+                        if (what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) image.visibility = GONE
+                        false
+                    }
+                    start()
+                }
                 setVideoURI(item.uri)
-                start()
             }
-            addView(video, LayoutParams(-2, -2, Gravity.CENTER))
+            addView(video, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT, Gravity.CENTER))
+            controller.setAnchorView(this)
         }
 
         fun stop() {
@@ -235,6 +272,7 @@ class Viewer(private val activity: MainActivity, val source: Source, private var
                 removeView(it)
             }
             video = null
+            image.visibility = VISIBLE
         }
 
         fun fit() {
@@ -253,26 +291,6 @@ class Viewer(private val activity: MainActivity, val source: Source, private var
             val k = (scale() * factor).coerceIn(base, base * MAX_ZOOM) / scale()
             transform.postScale(k, k, x, y)
             clamp()
-        }
-
-        fun toggleZoom(x: Float, y: Float) {
-            if (image.drawable == null || video != null) return
-            val startScale = scale()
-            val targetScale = if (zoomed) base else base * 2.5f
-            var lastScale = startScale
-            ValueAnimator.ofFloat(startScale, targetScale).apply {
-                duration = 180
-                interpolator = DecelerateInterpolator()
-                addUpdateListener {
-                    val s = it.animatedValue as Float
-                    if (lastScale > 0f) {
-                        transform.postScale(s / lastScale, s / lastScale, x, y)
-                        clamp()
-                    }
-                    lastScale = s
-                }
-                start()
-            }
         }
 
         fun pan(dx: Float, dy: Float) {
