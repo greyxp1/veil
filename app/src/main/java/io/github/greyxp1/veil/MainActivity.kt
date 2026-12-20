@@ -81,33 +81,55 @@ private const val UP = 8
 private const val DOWN = 9
 private const val SEARCH = 10
 private const val NEW_FOLDER = 11
-private const val LOCK = 12
+private const val SELECT_ALL = 13
+private const val DELETE_FOLDER = 14
+private const val MOVE_FOLDER = 15
+private const val RENAME_FOLDER = 16
+private const val UNDO = 17
+private const val REDO = 18
+private const val TRASH = 19
+private const val RESTORE = 20
+private const val EMPTY_TRASH = 21
 
 /** Media rows matching a selection, loaded a page at a time, or the rows for fixed [ids] in their order. */
-class Source(private val selection: String, private val args: Array<String>? = null, private val ids: List<Long>? = null) {
+class Source(
+    private val selection: String,
+    private val args: Array<String>? = null,
+    private val ids: List<Long>? = null,
+    val trashedOnly: Boolean = false,
+) {
     val items = ArrayList<Media>()
     var more = true
     var loading = false
     var generation = 0
 
     fun fetch(resolver: ContentResolver, offset: Int, limit: Int): List<Media> {
-        if (ids == null) return queryMedia(resolver, selection, args, offset, limit)
+        if (ids == null) return queryMedia(resolver, selection, args, offset, limit, trashedOnly)
         if (ids.isEmpty()) return emptyList()
         val order = ids.withIndex().associate { it.value to it.index }
-        return queryMedia(resolver, "$selection AND _id IN (${ids.joinToString(",")})", args).sortedBy { order[it.id] }
+        return queryMedia(resolver, "$selection AND _id IN (${ids.joinToString(",")})", args, trashedOnly = trashedOnly)
+            .sortedBy { order[it.id] }
     }
+
+    fun fetchAll(resolver: ContentResolver): List<Media> = fetch(resolver, 0, 0)
 
     fun finished(page: List<Media>, limit: Int) {
         loading = false
-        more = ids == null && page.size == limit
+        more = ids == null && limit > 0 && page.size == limit
     }
 }
 
 /**
- * A screen on the back stack. [parent] is where New folder creates folders, if the screen offers it, and [hidden]
- * screens close when hidden folders lock.
+ * A screen on the back stack. [parent] is where New folder creates folders, if the screen offers it, [folder] is the
+ * open folder (if any, so it can be deleted from inside), and [hidden] screens close when hidden folders lock.
  */
-private class Screen(val view: View, val title: CharSequence? = null, val parent: String? = null, val hidden: Boolean = false)
+private class Screen(
+    val view: View,
+    val title: CharSequence? = null,
+    val parent: String? = null,
+    val folder: Folder? = null,
+    val hidden: Boolean = false,
+)
 
 /** Hidden folders stay unlocked while Veil is in the foreground and [until] afterwards, or until the screen turns off. */
 private object Lock {
@@ -121,11 +143,15 @@ private object Lock {
 class MainActivity : Activity() {
     val io = Executors.newCachedThreadPool()
 
-    // Newest requests first, so thumbnails for the tiles on screen load before ones scrolled past.
-    private val thumbIo = ThreadPoolExecutor(4, 4, 0, TimeUnit.SECONDS, object : LinkedBlockingDeque<Runnable>() {
-        override fun offer(e: Runnable) = offerFirst(e)
-    })
-    val thumbs = object : LruCache<Long, Bitmap>((Runtime.getRuntime().maxMemory() / 4).toInt()) {
+        // Keep at most 128 queued thumbnail tasks so fast scrolling never piles up stale work.
+        private val queue = object : LinkedBlockingDeque<Runnable>() {
+            override fun offer(e: Runnable): Boolean {
+                while (size >= 128) pollLast()
+                return offerFirst(e)
+            }
+        }
+        private val thumbIo = ThreadPoolExecutor(6, 6, 0, TimeUnit.SECONDS, queue)
+    val thumbs = object : LruCache<Long, Bitmap>((Runtime.getRuntime().maxMemory() / 6).toInt()) {
         override fun sizeOf(key: Long, value: Bitmap) = value.allocationByteCount
     }
 
@@ -146,6 +172,10 @@ class MainActivity : Activity() {
     private var viewing = false
     private var asked = false
 
+    private class UndoEntry(val label: String, val undo: () -> Unit, val redo: () -> Unit)
+    private val undoStack = ArrayList<UndoEntry>()
+    private val redoStack = ArrayList<UndoEntry>()
+
     private lateinit var holder: FrameLayout
     private lateinit var scrim: View
     private var bars = Insets.NONE
@@ -161,7 +191,7 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         window.setBackgroundDrawable(ColorDrawable(Color.BLACK))
         actionBar!!.setBackgroundDrawable(ColorDrawable(0xE6000000.toInt()))
-        thumbSize = resources.displayMetrics.widthPixels / COLUMNS
+        thumbSize = min(resources.displayMetrics.widthPixels / COLUMNS, 256)
         val module = moduleSettings()
         moduleEnabled = module != null
         prefs = module ?: settings()
@@ -265,7 +295,7 @@ class MainActivity : Activity() {
             val secret = items.any { isHidden(it.path) }
             runOnUiThread {
                 val view = { push(Screen(Viewer(this, source, 0), hidden = secret)) }
-                if (secret) requireUnlock(::finish, view) else view()
+                if (secret) requireUnlock(::finish, force = true, action = view) else view()
             }
         }
     }
@@ -306,8 +336,8 @@ class MainActivity : Activity() {
         refreshMenu()
     }
 
-    private fun requireUnlock(cancel: () -> Unit = {}, action: () -> Unit) {
-        if (Lock.open) return action()
+    private fun requireUnlock(cancel: () -> Unit = {}, force: Boolean = false, action: () -> Unit) {
+        if (!force && Lock.open) return action()
         if (!getSystemService(KeyguardManager::class.java).isDeviceSecure) {
             unlock()
             return action()
@@ -347,18 +377,32 @@ class MainActivity : Activity() {
         return pins + (list - pins.toSet()).sortedByDescending { it.cover?.date }
     }
 
-    /** Lists are flat, so they hold folders with media of their own, empty folders and pins, but no bare parents. */
-    private fun listed(folder: Folder) = folder.bucket != null || folder.count == 0 || isPinned(folder.path)
-
+    /** Top-level visible folders (with pins first), All first and Hidden last. */
     private fun mainFolders(): List<Folder> {
-        val (hiddenOnes, shown) = folders.values.filter(::listed).partition { isHidden(it.path) }
         val visible = rows.filter { !isHidden(it.path) }
         allEntry.count = visible.size
         allEntry.cover = visible.firstOrNull()
-        return listOf(allEntry) + ordered(shown) + listOfNotNull(hiddenEntry.takeIf { hiddenOnes.isNotEmpty() })
+        val shown = folders.values.filter { !isHidden(it.path) && it.parent.isEmpty() }
+        val hasHidden = folders.values.any { isHidden(it.path) }
+        return listOf(allEntry) + ordered(shown) + listOfNotNull(hiddenEntry.takeIf { hasHidden })
     }
 
-    private fun hiddenFolders() = ordered(folders.values.filter { listed(it) && isHidden(it.path) })
+    private fun hiddenRoot() = folders.values
+        .filter { isHidden(it.path) && (it.parent.isEmpty() || !isHidden(it.parent)) }
+        .singleOrNull()
+
+    /** Direct hidden folders (subfolders of the single hidden root, with pins first). */
+    private fun hiddenFolders(): List<Folder> {
+        val hiddenAll = folders.values.filter { isHidden(it.path) }
+        val roots = hiddenAll.filter { f -> f.parent.isEmpty() || !isHidden(f.parent) }
+        val shown = if (roots.size == 1) {
+            val root = roots[0]
+            hiddenAll.filter { it.parent.equals(root.path, ignoreCase = true) }
+        } else {
+            roots
+        }
+        return ordered(shown)
+    }
 
     /** Subfolders, leaving hidden ones of a visible folder to the Hidden list. */
     private fun children(folder: Folder) = ordered(
@@ -382,13 +426,55 @@ class MainActivity : Activity() {
     private fun open(folder: Folder) {
         when {
             folder === allEntry -> push(Screen(Grid({ emptyList() }, visibleSource()).also { all = it }, "All"))
-            folder === hiddenEntry -> requireUnlock { push(Screen(Grid({ hiddenFolders() }, null), "Hidden", hidden = true)) }
+            folder === hiddenEntry -> requireUnlock(force = true) {
+                val root = hiddenRoot()
+                val directSource = root?.let { Source("$MEDIA AND relative_path LIKE ? ESCAPE '\\'", arrayOf(escapeLike(it.path))) }
+                push(Screen(Grid({ hiddenFolders() }, directSource), "Hidden", parent = root?.path, hidden = true))
+            }
             else -> {
                 val secret = isHidden(folder.path)
                 val grid = { Grid({ children(folder) }, Source("$MEDIA AND relative_path LIKE ? ESCAPE '\\'", arrayOf(escapeLike(folder.path)))) }
-                val view = { push(Screen(grid(), folder.name, folder.path, secret)) }
-                if (secret) requireUnlock(action = view) else view()
+                val view = { push(Screen(grid(), folder.name, folder.path, folder, secret)) }
+                if (secret && stack.none { it.hidden }) requireUnlock(force = true, action = view) else view()
             }
+        }
+    }
+
+    private fun openTrash() {
+        val src = Source(MEDIA, trashedOnly = true)
+        push(Screen(Grid({ emptyList() }, src), "Trash"))
+    }
+
+    private fun restoreFromTrash(items: List<Media>) = io.execute {
+        val values = ContentValues().apply { put(MediaStore.MediaColumns.IS_TRASHED, 0) }
+        val ok = items.count { m -> runCatching { contentResolver.update(m.uri, values, null, null) > 0 }.getOrDefault(false) }
+        runOnUiThread {
+            if (ok < items.size) toast("Couldn't restore some files")
+            reload()
+        }
+    }
+
+    private fun deleteForever(items: List<Media>) {
+        if (items.isEmpty()) return
+        AlertDialog.Builder(this)
+            .setMessage(if (items.size == 1) "Permanently delete 1 item?" else "Permanently delete ${items.size} items?")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Delete") { _, _ ->
+                io.execute {
+                    val ok = items.count { m -> runCatching { contentResolver.delete(m.uri, null, null) > 0 }.getOrDefault(false) }
+                    runOnUiThread {
+                        if (ok < items.size) toast("Couldn't delete some files")
+                        reload()
+                    }
+                }
+            }
+            .show()
+    }
+
+    private fun emptyTrash(source: Source) = io.execute {
+        val allTrashed = runCatching { source.fetchAll(contentResolver) }.getOrDefault(emptyList())
+        runOnUiThread {
+            if (allTrashed.isEmpty()) toast("Trash is empty") else deleteForever(allTrashed)
         }
     }
 
@@ -530,30 +616,162 @@ class MainActivity : Activity() {
         toast("No app can edit this file")
     }
 
-    private fun chooseFolder(items: List<Media>) {
-        // While locked, hidden folders wait behind a Hidden entry that unlocks them.
-        val locked = !Lock.open && hidden.isNotEmpty()
-        val shown = folders.values.filter { !locked || !isHidden(it.path) }
-        val pins = pinned.mapNotNull { folders[it.lowercase()] }.filter { it in shown }
-        val list = pins + (shown - pins.toSet()).sortedBy { it.path.lowercase() }
-        val labels = listOf("New folder") + list.map { it.path.trimEnd('/') } + listOfNotNull("Hidden".takeIf { locked })
-        AlertDialog.Builder(this)
-            .setTitle("Move to folder")
-            .setItems(labels.toTypedArray()) { _, which ->
-                when {
-                    which == 0 -> newFolder(items)
-                    which <= list.size -> move(items, list[which - 1].path)
-                    else -> requireUnlock { chooseFolder(items) }
-                }
-            }
-            .show()
+    private fun recordUndo(label: String, undo: () -> Unit, redo: () -> Unit) {
+        undoStack += UndoEntry(label, undo, redo)
+        if (undoStack.size > 20) undoStack.removeAt(0)
+        redoStack.clear()
+        refreshMenu()
     }
 
-    private fun newFolder(items: List<Media>) {
-        val parents = listOf("") + folders.values.map { it.path }.filter { Lock.open || !isHidden(it) }.sortedBy { it.lowercase() }
-        val parent = Spinner(this).apply {
-            adapter = ArrayAdapter(context, android.R.layout.simple_spinner_dropdown_item, parents.map { it.trimEnd('/').ifEmpty { "Storage" } })
+    private fun doUndo() {
+        val entry = undoStack.removeLastOrNull() ?: return
+        redoStack += entry
+        refreshMenu()
+        entry.undo()
+        toast("Undid ${entry.label}")
+    }
+
+    private fun doRedo() {
+        val entry = redoStack.removeLastOrNull() ?: return
+        undoStack += entry
+        refreshMenu()
+        entry.redo()
+        toast("Redid ${entry.label}")
+    }
+
+    private fun hiddenRootPath() = folders.values
+        .firstOrNull { isHidden(it.path) && (it.parent.isEmpty() || !isHidden(it.parent)) }
+        ?.path ?: hidden.firstOrNull().orEmpty()
+
+    private fun chooseFolder(
+        items: List<Media>,
+        chosen: List<Folder> = emptyList(),
+        dir: String = "",
+        pickerUnlocked: Boolean = false,
+        onDone: (() -> Unit)? = null,
+    ) {
+        val unlocked = pickerUnlocked || stack.any { it.hidden }
+        val locked = !unlocked && hidden.isNotEmpty()
+        val shown = folders.values.filter { f ->
+            (!locked || !isHidden(f.path)) && chosen.none { f.path.isUnder(it.path) }
         }
+        val entries = if (dir.isEmpty()) {
+            ordered(shown.filter { it.parent.isEmpty() && !isHidden(it.path) })
+        } else {
+            ordered(shown.filter { it.parent.equals(dir, ignoreCase = true) })
+        }
+        val applyMove = { target: String ->
+            if (chosen.isNotEmpty()) moveFolders(chosen, target, onDone) else move(items, target)
+        }
+        val canMoveHere = dir.isNotEmpty() || chosen.isNotEmpty()
+        val builder = AlertDialog.Builder(this)
+            .setTitle(dir.trimEnd('/').ifEmpty { "Move to folder" })
+            .setNeutralButton("New folder") { _, _ -> newFolder(items, chosen, dir, onDone) }
+            .setNegativeButton("Cancel", null)
+        if (canMoveHere) {
+            builder.setPositiveButton("Move here") { _, _ -> applyMove(dir) }
+        }
+        val dialog = builder.create()
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(4), dp(16), 0)
+        }
+        val query = EditText(this).apply {
+            hint = "Search folders"
+            inputType = InputType.TYPE_CLASS_TEXT
+            setSingleLine()
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = GradientDrawable().apply {
+                setColor(0x18FFFFFF)
+                cornerRadius = dp(10).toFloat()
+            }
+        }
+        val list = android.widget.ListView(this).apply {
+            divider = null
+            dividerHeight = 0
+        }
+        var displayed: List<Pair<String, () -> Unit>> = emptyList()
+        fun rowView(text: String, subtitle: Boolean = false) = TextView(this).apply {
+            this.text = text
+            textSize = 15f
+            setTextColor(if (subtitle) 0xFFB0B0B0.toInt() else Color.WHITE)
+            setPadding(dp(8), dp(12), dp(8), dp(12))
+            isSingleLine = true
+            ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+        }
+        fun rebuild(text: String) {
+            val q = text.trim()
+            displayed = buildList {
+                if (q.isEmpty()) {
+                    if (dir.isNotEmpty()) {
+                        val up = dir.trimEnd('/').substringBeforeLast('/', "").let { if (it.isEmpty()) "" else "$it/" }
+                        add("←  Back" to { dialog.dismiss(); chooseFolder(items, chosen, up, pickerUnlocked && up.isNotEmpty(), onDone) })
+                    }
+                    for (f in entries) {
+                        val prefix = if (isPinned(f.path)) "📌 " else ""
+                        val label = "$prefix${f.name}  ›"
+                        add(label to {
+                            dialog.dismiss()
+                            chooseFolder(items, chosen, f.path, pickerUnlocked, onDone)
+                        })
+                    }
+                    if (dir.isEmpty() && hidden.isNotEmpty()) {
+                        add("Hidden  ›" to {
+                            dialog.dismiss()
+                            if (unlocked) chooseFolder(items, chosen, hiddenRootPath(), true, onDone)
+                            else requireUnlock(force = true) {
+                                Lock.until = 0
+                                saveUnlock()
+                                chooseFolder(items, chosen, hiddenRootPath(), true, onDone)
+                            }
+                        })
+                    }
+                } else {
+                    val found = shown.filter { it.path.contains(q, ignoreCase = true) }
+                        .sortedWith(compareByDescending<Folder> { it.name.startsWith(q, ignoreCase = true) }.thenBy { it.path.lowercase() })
+                    for (f in found) {
+                        add("${f.path.trimEnd('/')}  ›" to {
+                            dialog.dismiss()
+                            chooseFolder(items, chosen, f.path, pickerUnlocked, onDone)
+                        })
+                    }
+                    if (locked) {
+                        add("Unlock Hidden…" to {
+                            dialog.dismiss()
+                            requireUnlock(force = true) {
+                                Lock.until = 0
+                                saveUnlock()
+                                chooseFolder(items, chosen, hiddenRootPath(), true, onDone)
+                            }
+                        })
+                    }
+                }
+            }
+            list.adapter = object : BaseAdapter() {
+                override fun getCount() = displayed.size
+                override fun getItem(p: Int) = displayed[p]
+                override fun getItemId(p: Int) = p.toLong()
+                override fun getView(p: Int, convertView: View?, parent: ViewGroup): View {
+                    val text = displayed[p].first
+                    val isBack = text.startsWith("←")
+                    return rowView(text, isBack)
+                }
+            }
+        }
+        list.setOnItemClickListener { _, _, pos, _ -> displayed.getOrNull(pos)?.second?.invoke() }
+        query.addTextChangedListener(object : TextWatcher {
+            override fun afterTextChanged(s: Editable) = rebuild(s.toString())
+            override fun beforeTextChanged(s: CharSequence, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence, start: Int, before: Int, count: Int) {}
+        })
+        rebuild("")
+        box.addView(query, LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, dp(4), 0, dp(8)) })
+        box.addView(list, LinearLayout.LayoutParams(-1, dp(320)))
+        dialog.setView(box)
+        dialog.show()
+    }
+
+    private fun newFolder(items: List<Media>, chosen: List<Folder> = emptyList(), parent: String = "", onDone: (() -> Unit)? = null) {
         val name = EditText(this).apply {
             hint = "Name"
             inputType = InputType.TYPE_CLASS_TEXT
@@ -561,7 +779,12 @@ class MainActivity : Activity() {
         val form = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(8), dp(20), 0)
-            addView(parent)
+            if (parent.isNotEmpty()) {
+                addView(TextView(context).apply {
+                    text = "In ${parent.trimEnd('/')}"
+                    setPadding(0, 0, 0, dp(8))
+                })
+            }
             addView(name)
         }
         AlertDialog.Builder(this)
@@ -569,19 +792,168 @@ class MainActivity : Activity() {
             .setView(form)
             .setPositiveButton("Move") { _, _ ->
                 val folder = name.text.toString().trim().trim('/')
-                if (folder.isNotEmpty()) move(items, parents[parent.selectedItemPosition] + folder + "/")
+                if (folder.isNotEmpty()) {
+                    val dest = parent + folder + "/"
+                    if (chosen.isNotEmpty()) moveFolders(chosen, dest, onDone) else move(items, dest)
+                }
             }
             .show()
     }
 
-    private fun move(items: List<Media>, path: String) = io.execute {
-        val failed = items.count { media ->
-            runCatching {
+    private fun moveFolders(chosen: List<Folder>, targetParent: String, onDone: (() -> Unit)? = null) = io.execute {
+        var failed = 0
+        var kept = 0
+        val movedMap = ArrayList<Pair<String, String>>()
+        for (folder in chosen) {
+            val destBase = targetParent + folder.name + "/"
+            if (destBase.equals(folder.path, ignoreCase = true) || destBase.isUnder(folder.path)) continue
+            val items = rows.filter { it.path.isUnder(folder.path) }
+            if (items.isEmpty()) {
+                val srcDir = File(storage, folder.path)
+                val dstDir = File(storage, destBase)
+                dstDir.parentFile?.mkdirs()
+                if (!srcDir.renameTo(dstDir)) {
+                    if (dstDir.mkdirs() || dstDir.isDirectory) {
+                        if (prune(srcDir)) kept++
+                    } else {
+                        failed++
+                    }
+                }
+                movedMap += folder.path to destBase
+            } else {
+                var folderFailed = 0
+                for (media in items) {
+                    val newPath = destBase + media.path.substring(folder.path.length)
+                    val ok = runCatching {
+                        contentResolver.update(media.uri, ContentValues().apply { put(MediaStore.MediaColumns.RELATIVE_PATH, newPath) }, null, null) > 0
+                    }.onFailure { Log.w("Veil", "Moving ${media.uri} failed", it) }.getOrDefault(false)
+                    if (!ok) folderFailed++
+                }
+                failed += folderFailed
+                if (folderFailed == 0) {
+                    if (prune(File(storage, folder.path))) kept++
+                    movedMap += folder.path to destBase
+                }
+            }
+        }
+        runOnUiThread {
+            if (movedMap.isNotEmpty()) {
+                for ((oldPath, newPath) in movedMap) {
+                    for (i in hidden.indices) {
+                        if (hidden[i].isUnder(oldPath)) hidden[i] = newPath + hidden[i].substring(oldPath.length)
+                    }
+                    for (i in pinned.indices) {
+                        if (pinned[i].isUnder(oldPath)) pinned[i] = newPath + pinned[i].substring(oldPath.length)
+                    }
+                }
+                prefs.edit()
+                    .putString(KEY_HIDDEN, hidden.joinToString("\n"))
+                    .putString(KEY_PINNED, pinned.joinToString("\n"))
+                    .apply()
+            }
+            when {
+                failed > 0 -> toast("Couldn't move some files")
+                kept > 0 -> toast("Moved media; kept source folder with non-media files")
+            }
+            onDone?.invoke()
+            reload()
+        }
+    }
+
+    private fun renameFolder(folder: Folder, onDone: (() -> Unit)? = null) {
+        val input = EditText(this).apply {
+            setText(folder.name)
+            setSelection(text.length)
+            inputType = InputType.TYPE_CLASS_TEXT
+            setSingleLine()
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Rename folder")
+            .setView(FrameLayout(this).apply {
+                setPadding(dp(20), dp(8), dp(20), 0)
+                addView(input)
+            })
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Rename") { _, _ ->
+                val newName = input.text.toString().trim().trim('/')
+                if (newName.isEmpty() || newName == folder.name || newName.contains('/')) return@setPositiveButton
+                val destBase = folder.parent + newName + "/"
+                performFolderMove(folder.path, destBase, record = true, onDone = onDone)
+            }
+            .show()
+    }
+
+    private fun performFolderMove(oldPath: String, newPath: String, record: Boolean = false, onDone: (() -> Unit)? = null): Unit = io.execute {
+        val items = rows.filter { it.path.isUnder(oldPath) }
+        var failed = 0
+        var kept = false
+        if (items.isEmpty()) {
+            val srcDir = File(storage, oldPath)
+            val dstDir = File(storage, newPath)
+            dstDir.parentFile?.mkdirs()
+            if (!srcDir.renameTo(dstDir)) {
+                if (dstDir.mkdirs() || dstDir.isDirectory) kept = prune(srcDir) else failed++
+            }
+        } else {
+            for (media in items) {
+                val target = newPath + media.path.substring(oldPath.length)
+                val ok = runCatching {
+                    contentResolver.update(media.uri, ContentValues().apply { put(MediaStore.MediaColumns.RELATIVE_PATH, target) }, null, null) > 0
+                }.onFailure { Log.w("Veil", "Moving ${media.uri} failed", it) }.getOrDefault(false)
+                if (!ok) failed++
+            }
+            if (failed == 0) kept = prune(File(storage, oldPath))
+        }
+        runOnUiThread {
+            if (failed == 0) {
+                for (i in hidden.indices) if (hidden[i].isUnder(oldPath)) hidden[i] = newPath + hidden[i].substring(oldPath.length)
+                for (i in pinned.indices) if (pinned[i].isUnder(oldPath)) pinned[i] = newPath + pinned[i].substring(oldPath.length)
+                prefs.edit().putString(KEY_HIDDEN, hidden.joinToString("\n")).putString(KEY_PINNED, pinned.joinToString("\n")).apply()
+                if (record) {
+                    recordUndo("rename", { performFolderMove(newPath, oldPath) }, { performFolderMove(oldPath, newPath) })
+                }
+            }
+            when {
+                failed > 0 -> toast("Couldn't move some files")
+                kept -> toast("Moved media; kept source folder with non-media files")
+            }
+            onDone?.invoke()
+            reload()
+        }
+    }
+
+    private fun move(items: List<Media>, path: String, record: Boolean = true) = io.execute {
+        val moved = ArrayList<Pair<Uri, String>>()
+        var failed = 0
+        for (media in items) {
+            val ok = runCatching {
                 contentResolver.update(media.uri, ContentValues().apply { put(MediaStore.MediaColumns.RELATIVE_PATH, path) }, null, null) > 0
-            }.onFailure { Log.w("Veil", "Moving ${media.uri} failed", it) }.getOrDefault(false).not()
+            }.onFailure { Log.w("Veil", "Moving ${media.uri} failed", it) }.getOrDefault(false)
+            if (ok) moved += media.uri to media.path else failed++
         }
         runOnUiThread {
             if (failed > 0) toast("Couldn't move some files")
+            if (record && moved.isNotEmpty()) {
+                recordUndo(
+                    "move",
+                    undo = {
+                        io.execute {
+                            for ((uri, oldPath) in moved) {
+                                runCatching { contentResolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.RELATIVE_PATH, oldPath) }, null, null) }
+                            }
+                            runOnUiThread { reload() }
+                        }
+                    },
+                    redo = {
+                        io.execute {
+                            for ((uri, _) in moved) {
+                                runCatching { contentResolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.RELATIVE_PATH, path) }, null, null) }
+                            }
+                            runOnUiThread { reload() }
+                        }
+                    },
+                )
+            }
             reload()
         }
     }
@@ -590,23 +962,43 @@ class MainActivity : Activity() {
      * Moves media and everything inside folders to the trash, then removes the folders once empty. Trashed files
      * stay in their folder until restored or expired, so a folder holding only those stays on disk out of view.
      */
-    private fun delete(media: List<Media>, chosen: List<Folder>) {
+    private fun delete(media: List<Media>, chosen: List<Folder>, onDone: (() -> Unit)? = null) {
         val ids = media.mapTo(HashSet()) { it.id }
         val items = if (chosen.isEmpty()) media else rows.filter { m -> m.id in ids || chosen.any { m.path.isUnder(it.path) } }
         val run = {
             io.execute {
                 val values = ContentValues().apply { put(MediaStore.MediaColumns.IS_TRASHED, 1) }
+                val trashedUris = ArrayList<Uri>()
                 // MediaProvider only trashes items one URI at a time.
-                val trashed = items.count { media ->
-                    runCatching { contentResolver.update(media.uri, values, null, null) > 0 }
-                        .onFailure { Log.w("Veil", "Trashing ${media.uri} failed", it) }.getOrDefault(false)
+                for (m in items) {
+                    val ok = runCatching { contentResolver.update(m.uri, values, null, null) > 0 }
+                        .onFailure { Log.w("Veil", "Trashing ${m.uri} failed", it) }.getOrDefault(false)
+                    if (ok) trashedUris += m.uri
                 }
                 val kept = chosen.filter { prune(File(storage, it.path)) }
                 runOnUiThread {
+                    if (trashedUris.isNotEmpty()) {
+                        val restore = {
+                            io.execute {
+                                val v = ContentValues().apply { put(MediaStore.MediaColumns.IS_TRASHED, 0) }
+                                for (u in trashedUris) runCatching { contentResolver.update(u, v, null, null) }
+                                runOnUiThread { reload() }
+                            }
+                        }
+                        val retrash = {
+                            io.execute {
+                                val v = ContentValues().apply { put(MediaStore.MediaColumns.IS_TRASHED, 1) }
+                                for (u in trashedUris) runCatching { contentResolver.update(u, v, null, null) }
+                                runOnUiThread { reload() }
+                            }
+                        }
+                        recordUndo("delete", restore, retrash)
+                    }
                     when {
-                        trashed < items.size -> toast("Couldn't delete some files")
+                        trashedUris.size < items.size -> toast("Couldn't delete some files")
                         kept.isNotEmpty() -> toast("Kept ${kept.joinToString { it.name }} because of other files in it")
                     }
+                    onDone?.invoke()
                     reload()
                 }
             }
@@ -649,6 +1041,10 @@ class MainActivity : Activity() {
         val top = stack.removeLastOrNull() ?: return finish()
         (top.view as? Viewer)?.stop()
         if (top.view === all) all = null
+        if (top.hidden && stack.none { it.hidden }) {
+            Lock.until = 0
+            saveUnlock()
+        }
         if (stack.isEmpty()) finish() else show()
     }
 
@@ -684,7 +1080,12 @@ class MainActivity : Activity() {
         // Grids share one menu kind, since rebuilding the menu would drop an expanded search field.
         val kind = when (val view = top.view) {
             is Viewer -> if ((view.media?.id ?: -1) < 0) 1 else 2
-            is Grid -> if (top.parent != null) 3 else 4
+            is Grid -> when {
+                view.source?.trashedOnly == true -> 6
+                top.folder != null -> 5
+                top.parent != null -> 3
+                else -> 4
+            }
             else -> 0
         }
         if (kind != menuKind) {
@@ -732,11 +1133,11 @@ class MainActivity : Activity() {
         val top = stack.lastOrNull() ?: return true
         when (val view = top.view) {
             is Viewer -> {
-                menu.add(0, SHARE, 0, "Share").setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM)
-                menu.add(0, EDIT, 0, "Edit").setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM)
+                menu.add(0, SHARE, 0, "Share").setIcon(R.drawable.ic_share).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
+                menu.add(0, EDIT, 0, "Edit").setIcon(R.drawable.ic_edit).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
                 if ((view.media?.id ?: -1) >= 0) {
-                    menu.add(0, MOVE, 0, "Move to folder")
-                    menu.add(0, DELETE, 0, "Delete")
+                    menu.add(0, MOVE, 0, "Move").setIcon(R.drawable.ic_move).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
+                    menu.add(0, DELETE, 0, "Delete").setIcon(R.drawable.ic_delete).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
                 }
             }
             is Grid -> {
@@ -758,7 +1159,7 @@ class MainActivity : Activity() {
                         }
                     })
                 }
-                searchItem = menu.add(0, SEARCH, 0, "Search").setIcon(android.R.drawable.ic_menu_search).setActionView(field).apply {
+                searchItem = menu.add(0, SEARCH, 0, "Search").setIcon(R.drawable.ic_search).setActionView(field).apply {
                     setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS or MenuItem.SHOW_AS_ACTION_COLLAPSE_ACTION_VIEW)
                     setOnActionExpandListener(object : MenuItem.OnActionExpandListener {
                         override fun onMenuItemActionExpand(item: MenuItem): Boolean {
@@ -778,8 +1179,20 @@ class MainActivity : Activity() {
                         }
                     })
                 }
-                if (Lock.open) menu.add(0, LOCK, 0, "Lock").setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM)
-                if (top.parent != null) menu.add(0, NEW_FOLDER, 0, "New folder")
+                if (undoStack.isNotEmpty()) menu.add(0, UNDO, 0, "Undo").setIcon(R.drawable.ic_undo).setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM)
+                if (redoStack.isNotEmpty()) menu.add(0, REDO, 0, "Redo").setIcon(R.drawable.ic_redo).setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM)
+                menu.add(0, SELECT_ALL, 0, "Select all")
+                if (view.source?.trashedOnly == true) {
+                    menu.add(0, EMPTY_TRASH, 0, "Empty trash")
+                } else {
+                    if (top.parent != null) menu.add(0, NEW_FOLDER, 0, "New folder")
+                    if (top.folder != null) {
+                        menu.add(0, RENAME_FOLDER, 0, "Rename folder")
+                        menu.add(0, MOVE_FOLDER, 0, "Move folder")
+                        menu.add(0, DELETE_FOLDER, 0, "Delete folder")
+                    }
+                    menu.add(0, TRASH, 0, "Trash")
+                }
                 menu.add(0, SETTINGS, 0, "Settings")
                 if (view === search) field.post(::syncSearch)
             }
@@ -791,8 +1204,24 @@ class MainActivity : Activity() {
         when (item.itemId) {
             android.R.id.home -> pop()
             SETTINGS -> push(Screen(settingsView(), "Settings"))
+            UNDO -> doUndo()
+            REDO -> doRedo()
+            TRASH -> openTrash()
+            EMPTY_TRASH -> (stack.lastOrNull()?.view as? Grid)?.source?.let(::emptyTrash)
+            SELECT_ALL -> (stack.lastOrNull()?.view as? Grid)?.selectAll()
             NEW_FOLDER -> stack.last().parent?.let(::createFolder)
-            LOCK -> lock()
+            RENAME_FOLDER -> stack.last().folder?.let { folder ->
+                val screen = stack.last()
+                renameFolder(folder) { if (stack.lastOrNull() === screen) pop() }
+            }
+            MOVE_FOLDER -> stack.last().folder?.let { folder ->
+                val screen = stack.last()
+                chooseFolder(emptyList(), listOf(folder)) { if (stack.lastOrNull() === screen) pop() }
+            }
+            DELETE_FOLDER -> stack.last().folder?.let { folder ->
+                val screen = stack.last()
+                delete(emptyList(), listOf(folder)) { if (stack.lastOrNull() === screen) pop() }
+            }
             SHARE, EDIT, MOVE, DELETE -> act(item.itemId, listOfNotNull((stack.last().view as? Viewer)?.media))
             else -> return false
         }
@@ -885,8 +1314,8 @@ class MainActivity : Activity() {
             override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
                 val tile = convertView as? Tile ?: Tile()
                 when (val item = item(position)) {
-                    is Folder -> tile.bind(item.cover, label(item, item.name.lowercase() in ambiguous), key(item) in selected)
-                    is Media -> tile.bind(item, null, item.id in selected)
+                    is Folder -> tile.bind(item.cover, label(item, item.name.lowercase() in ambiguous), key(item) in selected, isPinned(item.path))
+                    is Media -> tile.bind(item, null, item.id in selected, false)
                 }
                 return tile
             }
@@ -897,29 +1326,59 @@ class MainActivity : Activity() {
 
             override fun onPrepareActionMode(mode: ActionMode, menu: Menu): Boolean {
                 menu.clear()
-                val folders = chosenFolders()
-                if (folders.isEmpty()) {
-                    menu.add(0, SHARE, 0, "Share")
-                    menu.add(0, MOVE, 0, "Move to folder")
-                } else if (folders.size == 1 && selected.size == 1) {
-                    val folder = folders[0]
-                    val pin = pinned.indexOfFirst { it.equals(folder.path, ignoreCase = true) }
-                    if (hidden.none { folder.path.isUnder(it) && !it.equals(folder.path, ignoreCase = true) }) {
-                        menu.add(0, HIDE, 0, if (isHidden(folder.path)) "Unhide" else "Hide")
-                    }
-                    menu.add(0, PIN, 0, if (pin >= 0) "Unpin" else "Pin")
-                    if (pin > 0) menu.add(0, UP, 0, "Move up")
-                    if (pin >= 0 && pin < pinned.size - 1) menu.add(0, DOWN, 0, "Move down")
+                if (source?.trashedOnly == true) {
+                    menu.add(0, RESTORE, 0, "Restore").setIcon(R.drawable.ic_undo).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
+                    menu.add(0, DELETE, 0, "Delete forever").setIcon(R.drawable.ic_delete).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
+                    menu.add(0, SELECT_ALL, 0, "Select all").setShowAsAction(MenuItem.SHOW_AS_ACTION_NEVER)
+                    return true
                 }
-                menu.add(0, DELETE, 0, "Delete")
+                val folders = chosenFolders()
+                val media = chosenMedia()
+                if (folders.isEmpty()) {
+                    menu.add(0, SHARE, 0, "Share").setIcon(R.drawable.ic_share).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
+                    menu.add(0, MOVE, 0, "Move").setIcon(R.drawable.ic_move).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
+                } else {
+                    if (media.isEmpty()) {
+                        menu.add(0, MOVE, 0, "Move").setIcon(R.drawable.ic_move).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
+                    }
+                    if (folders.size == 1 && selected.size == 1) {
+                        val folder = folders[0]
+                        val pin = pinned.indexOfFirst { it.equals(folder.path, ignoreCase = true) }
+                        if (hidden.none { folder.path.isUnder(it) && !it.equals(folder.path, ignoreCase = true) }) {
+                            menu.add(0, HIDE, 0, if (isHidden(folder.path)) "Unhide" else "Hide")
+                                .setIcon(R.drawable.ic_hide).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
+                        }
+                        menu.add(0, PIN, 0, if (pin >= 0) "Unpin" else "Pin")
+                            .setIcon(R.drawable.ic_pin).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
+                        if (pin > 0) menu.add(0, UP, 0, "Move up")
+                        if (pin >= 0 && pin < pinned.size - 1) menu.add(0, DOWN, 0, "Move down")
+                        menu.add(0, RENAME_FOLDER, 0, "Rename")
+                    }
+                }
+                menu.add(0, DELETE, 0, "Delete").setIcon(R.drawable.ic_delete).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
+                menu.add(0, SELECT_ALL, 0, "Select all").setShowAsAction(MenuItem.SHOW_AS_ACTION_NEVER)
                 return true
             }
 
             override fun onActionItemClicked(mode: ActionMode, item: MenuItem): Boolean {
+                if (item.itemId == SELECT_ALL) {
+                    selectAll()
+                    return true
+                }
                 val media = chosenMedia()
                 val folders = chosenFolders()
+                if (source?.trashedOnly == true) {
+                    when (item.itemId) {
+                        RESTORE -> restoreFromTrash(media)
+                        DELETE -> deleteForever(media)
+                    }
+                    mode.finish()
+                    return true
+                }
                 when (item.itemId) {
-                    SHARE, MOVE -> act(item.itemId, media)
+                    SHARE -> act(item.itemId, media)
+                    MOVE -> if (folders.isNotEmpty()) chooseFolder(emptyList(), folders) else chooseFolder(media)
+                    RENAME_FOLDER -> renameFolder(folders[0])
                     DELETE -> delete(media, folders)
                     else -> folderAction(item.itemId, folders[0])
                 }
@@ -1041,6 +1500,42 @@ class MainActivity : Activity() {
             else -> null
         }
 
+        fun selectAll() {
+            val src = source
+            if (src != null && src.more) {
+                val gen = ++src.generation
+                src.loading = true
+                io.execute {
+                    val allItems = runCatching { src.fetchAll(contentResolver) }.getOrNull()
+                    runOnUiThread {
+                        if (gen != src.generation) return@runOnUiThread
+                        if (allItems != null) {
+                            src.items.clear()
+                            src.items += allItems
+                            src.loading = false
+                            src.more = false
+                        }
+                        toggleSelectAllLoaded()
+                    }
+                }
+            } else {
+                toggleSelectAllLoaded()
+            }
+        }
+
+        private fun toggleSelectAllLoaded() {
+            val allKeys = ArrayList<Any>()
+            for (f in tiles) key(f)?.let { allKeys += it }
+            source?.items?.forEach { allKeys += it.id }
+            if (allKeys.isEmpty()) return
+            if (selected.size >= allKeys.size && allKeys.all { it in selected }) {
+                selected.clear()
+            } else {
+                selected.addAll(allKeys)
+            }
+            update()
+        }
+
         private fun chosenMedia() = source?.items.orEmpty().filter { it.id in selected }
 
         private fun chosenFolders() = tiles.filter { key(it) in selected }
@@ -1072,6 +1567,11 @@ class MainActivity : Activity() {
             setShadowLayer(4f, 0f, 0f, Color.BLACK)
             setPadding(dp(6), dp(4), dp(6), dp(4))
         }
+        private val pinBadge = ImageView(context).apply {
+            setImageResource(R.drawable.ic_pin)
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            visibility = GONE
+        }
         private var media: Media? = null
         private var signal: CancellationSignal? = null
 
@@ -1080,14 +1580,16 @@ class MainActivity : Activity() {
             addView(image, LayoutParams(-1, -1))
             addView(label, LayoutParams(-1, -2, Gravity.BOTTOM))
             addView(play, LayoutParams(-2, -2, Gravity.TOP or Gravity.END))
+            addView(pinBadge, LayoutParams(dp(28), dp(28), Gravity.TOP or Gravity.END))
         }
 
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) = super.onMeasure(widthMeasureSpec, widthMeasureSpec)
 
-        fun bind(item: Media?, text: CharSequence?, checked: Boolean) {
+        fun bind(item: Media?, text: CharSequence?, checked: Boolean, pinnedTile: Boolean = false) {
             label.text = text
             label.visibility = if (text == null) GONE else VISIBLE
             play.visibility = if (text == null && item?.video == true) VISIBLE else GONE
+            pinBadge.visibility = if (text != null && pinnedTile) VISIBLE else GONE
             foreground = if (checked) selection else null
             if (item?.uri == media?.uri) return
             media = item
@@ -1098,8 +1600,11 @@ class MainActivity : Activity() {
             val s = CancellationSignal().also { signal = it }
             thumbIo.execute {
                 if (s.isCanceled) return@execute
-                val bitmap = runCatching { contentResolver.loadThumbnail(item.uri, Size(thumbSize, thumbSize), s) }.getOrNull()
-                    ?: return@execute
+                val bitmap = try {
+                    contentResolver.loadThumbnail(item.uri, Size(thumbSize, thumbSize), s)
+                } catch (_: Throwable) {
+                    null
+                } ?: return@execute
                 thumbs.put(item.id, bitmap)
                 image.post { if (media?.uri == item.uri) image.setImageBitmap(bitmap) }
             }

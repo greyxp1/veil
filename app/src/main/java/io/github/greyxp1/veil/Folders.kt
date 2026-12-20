@@ -74,12 +74,16 @@ fun queryMedia(
     args: Array<String>? = null,
     offset: Int = 0,
     limit: Int = 0,
+    trashedOnly: Boolean = false,
 ): List<Media> {
     val rows = ArrayList<Media>()
     val query = Bundle().apply {
         putString(ContentResolver.QUERY_ARG_SQL_SELECTION, selection)
         putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, args)
         putString(ContentResolver.QUERY_ARG_SQL_SORT_ORDER, "datetaken DESC, _id DESC")
+        if (trashedOnly) {
+            putInt(MediaStore.QUERY_ARG_MATCH_TRASHED, MediaStore.MATCH_ONLY)
+        }
         if (limit > 0) {
             putInt(ContentResolver.QUERY_ARG_LIMIT, limit)
             putInt(ContentResolver.QUERY_ARG_OFFSET, offset)
