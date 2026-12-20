@@ -3,6 +3,7 @@ package io.github.greyxp1.veil
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
+import android.view.animation.DecelerateInterpolator
 import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.RectF
@@ -75,10 +76,44 @@ class Viewer(private val activity: MainActivity, val source: Source, private var
     /** Rebinds the pages after the source loaded more items or changed. */
     fun refresh() {
         if (source.items.isEmpty()) return
+        val prevId = current.media?.id
+        val prevIndex = index
         index = index.coerceIn(source.items.indices)
+        val newItem = source.items[index]
+        val replaced = prevId != null && prevId != newItem.id && settling == null && !dragging
         pages.forEachIndexed { i, page -> page.bind(source.items.getOrNull(index + i - 1), i == 1) }
         place()
+        if (replaced && width > 0) {
+            val fromRight = index == prevIndex
+            current.animate().cancel()
+            current.scaleX = 1f
+            current.scaleY = 1f
+            current.alpha = 0f
+            current.translationX = if (fromRight) width * 0.25f else -width * 0.25f
+            current.animate()
+                .translationX(0f)
+                .alpha(1f)
+                .setDuration(220)
+                .setInterpolator(DecelerateInterpolator())
+                .start()
+        } else {
+            current.alpha = 1f
+            current.scaleX = 1f
+            current.scaleY = 1f
+        }
         if (index >= source.items.size - 5) activity.loadMore(source)
+    }
+
+    /** Plays a quick shrink-and-fade on the current item when deleting or moving it out of the viewer. */
+    fun animateOut() {
+        current.animate().cancel()
+        current.animate()
+            .alpha(0f)
+            .scaleX(0.9f)
+            .scaleY(0.9f)
+            .setDuration(160)
+            .setInterpolator(DecelerateInterpolator())
+            .start()
     }
 
     fun stop() = pages.forEach { it.stop() }
@@ -89,7 +124,8 @@ class Viewer(private val activity: MainActivity, val source: Source, private var
         dragging = false
         val dir = if (index + direction in source.items.indices) direction else 0
         settling = ValueAnimator.ofFloat(offset, -dir * width.toFloat()).apply {
-            duration = 200
+            duration = 220
+            interpolator = DecelerateInterpolator()
             addUpdateListener {
                 offset = it.animatedValue as Float
                 place()
@@ -126,7 +162,7 @@ class Viewer(private val activity: MainActivity, val source: Source, private var
         private val image = ImageView(activity).apply { scaleType = ImageView.ScaleType.MATRIX }
         private val transform = Matrix()
         private var base = 1f
-        private var media: Media? = null
+        var media: Media? = null
         private var signal: CancellationSignal? = null
         private var video: VideoView? = null
         var controller: MediaController? = null
@@ -219,7 +255,25 @@ class Viewer(private val activity: MainActivity, val source: Source, private var
             clamp()
         }
 
-        fun toggleZoom(x: Float, y: Float) = if (zoomed) fit() else zoom(2.5f, x, y)
+        fun toggleZoom(x: Float, y: Float) {
+            if (image.drawable == null || video != null) return
+            val startScale = scale()
+            val targetScale = if (zoomed) base else base * 2.5f
+            var lastScale = startScale
+            ValueAnimator.ofFloat(startScale, targetScale).apply {
+                duration = 180
+                interpolator = DecelerateInterpolator()
+                addUpdateListener {
+                    val s = it.animatedValue as Float
+                    if (lastScale > 0f) {
+                        transform.postScale(s / lastScale, s / lastScale, x, y)
+                        clamp()
+                    }
+                    lastScale = s
+                }
+                start()
+            }
+        }
 
         fun pan(dx: Float, dy: Float) {
             transform.postTranslate(-dx, -dy)

@@ -49,6 +49,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
+import android.view.animation.DecelerateInterpolator
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.AbsListView
@@ -1092,6 +1093,7 @@ class MainActivity : Activity() {
     }
 
     private fun move(items: List<Media>, path: String, record: Boolean = true) {
+        (stack.lastOrNull()?.view as? Viewer)?.animateOut()
         val busy = BusyProgress("Moving ${items.size} items…")
         Ops.io.execute {
             val destDir = File(storage, path).apply { mkdirs() }
@@ -1212,17 +1214,23 @@ class MainActivity : Activity() {
                 }
             }
         }
-        if (chosen.isEmpty()) return run()
-        val folder = if (chosen.size == 1) "the folder" else "the folders"
+        val message = if (chosen.isEmpty()) {
+            if (items.size == 1) "Move this item to the trash?" else "Move ${items.size} items to the trash?"
+        } else {
+            val folder = if (chosen.size == 1) "the folder" else "the folders"
+            when (items.size) {
+                0 -> "Delete ${if (chosen.size == 1) "the empty folder" else "the empty folders"}?"
+                1 -> "Move 1 item to the trash and delete $folder?"
+                else -> "Move ${items.size} items to the trash and delete $folder?"
+            }
+        }
         AlertDialog.Builder(this)
-            .setMessage(
-                when (items.size) {
-                    0 -> "Delete ${if (chosen.size == 1) "the empty folder" else "the empty folders"}?"
-                    1 -> "Move 1 item to the trash and delete $folder?"
-                    else -> "Move ${items.size} items to the trash and delete $folder?"
-                },
-            )
-            .setPositiveButton("Delete") { _, _ -> run() }
+            .setMessage(message)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Delete") { _, _ ->
+                (stack.lastOrNull()?.view as? Viewer)?.animateOut()
+                run()
+            }
             .show()
     }
 
@@ -1243,8 +1251,9 @@ class MainActivity : Activity() {
     private fun push(screen: Screen) {
         hideKeyboard()
         activeGrid()?.mode?.finish()
+        val animate = stack.isNotEmpty()
         stack += screen
-        show()
+        show(if (animate) 1 else 0)
     }
 
     private fun pop() {
@@ -1257,7 +1266,7 @@ class MainActivity : Activity() {
             Lock.until = 0
             saveUnlock()
         }
-        if (stack.isEmpty()) finish() else show()
+        if (stack.isEmpty()) finish() else show(-1)
     }
 
     private fun back() {
@@ -1274,10 +1283,46 @@ class MainActivity : Activity() {
         backRegistered = needed
     }
 
-    private fun show() {
+    private fun show(direction: Int = 0) {
         val top = stack.last()
         holder.removeAllViews()
         holder.addView(top.view)
+        top.view.animate().cancel()
+        when {
+            direction > 0 && top.view is Viewer -> {
+                top.view.alpha = 0f
+                top.view.scaleX = 0.94f
+                top.view.scaleY = 0.94f
+                top.view.translationY = 0f
+                top.view.animate()
+                    .alpha(1f).scaleX(1f).scaleY(1f)
+                    .setDuration(180).setInterpolator(DecelerateInterpolator()).start()
+            }
+            direction > 0 -> {
+                top.view.alpha = 0f
+                top.view.scaleX = 1f
+                top.view.scaleY = 1f
+                top.view.translationY = dp(16).toFloat()
+                top.view.animate()
+                    .alpha(1f).translationY(0f)
+                    .setDuration(160).setInterpolator(DecelerateInterpolator()).start()
+            }
+            direction < 0 -> {
+                top.view.alpha = 0.5f
+                top.view.scaleX = 1f
+                top.view.scaleY = 1f
+                top.view.translationY = 0f
+                top.view.animate()
+                    .alpha(1f)
+                    .setDuration(140).setInterpolator(DecelerateInterpolator()).start()
+            }
+            else -> {
+                top.view.alpha = 1f
+                top.view.scaleX = 1f
+                top.view.scaleY = 1f
+                top.view.translationY = 0f
+            }
+        }
         actionBar!!.apply {
             title = top.title
             setDisplayShowTitleEnabled(top.title != null)
@@ -1906,7 +1951,9 @@ class MainActivity : Activity() {
             if (item?.uri == media?.uri) return
             media = item
             signal?.cancel()
+            image.animate().cancel()
             val cached = item?.let { thumbs.get(it.id) }
+            image.alpha = 1f
             image.setImageBitmap(cached)
             if (item == null || cached != null) return
             val s = CancellationSignal().also { signal = it }
@@ -1919,7 +1966,13 @@ class MainActivity : Activity() {
                     null
                 } ?: return@execute
                 thumbs.put(item.id, bitmap)
-                image.post { if (media?.uri == item.uri) image.setImageBitmap(bitmap) }
+                image.post {
+                    if (media?.uri == item.uri) {
+                        image.alpha = 0f
+                        image.setImageBitmap(bitmap)
+                        image.animate().alpha(1f).setDuration(120).start()
+                    }
+                }
             } } catch (_: RejectedExecutionException) {}
         }
     }
