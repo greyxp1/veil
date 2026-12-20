@@ -20,10 +20,13 @@ import android.graphics.Color
 import android.graphics.Insets
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Bundle
 import android.os.CancellationSignal
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.provider.MediaStore
 import android.provider.Settings
 import android.text.Editable
@@ -38,6 +41,7 @@ import android.util.LruCache
 import android.util.Size
 import android.view.ActionMode
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.Menu
 import android.view.MenuItem
 import android.view.MotionEvent
@@ -45,6 +49,8 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.AbsListView
 import android.widget.ArrayAdapter
 import android.widget.BaseAdapter
@@ -53,15 +59,18 @@ import android.widget.FrameLayout
 import android.widget.GridView
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.SearchView
+import android.widget.ProgressBar
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingDeque
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import kotlin.math.max
@@ -140,6 +149,11 @@ private object Lock {
     val open get() = until > 0 && (foreground || System.currentTimeMillis() < until)
 }
 
+/** Process-scoped serial executor for file mutations so activity restarts never abort moves mid-flight. */
+private object Ops {
+    val io: ExecutorService = Executors.newSingleThreadExecutor()
+}
+
 class MainActivity : Activity() {
     val io = Executors.newCachedThreadPool()
 
@@ -165,10 +179,9 @@ class MainActivity : Activity() {
     private val allEntry = Folder("")
     private val hiddenEntry = Folder("")
 
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val stack = ArrayList<Screen>()
     private var all: Grid? = null
-    private var search: Grid? = null
-    private var searchText = ""
     private var viewing = false
     private var asked = false
 
@@ -182,9 +195,26 @@ class MainActivity : Activity() {
     private var thumbSize = 0
     private val backCallback = OnBackInvokedCallback { back() }
     private var backRegistered = false
-    private var menuKind = -1
-    private var searchItem: MenuItem? = null
-    private var expanding = false
+
+    private fun runIo(task: () -> Unit) {
+        if (isDestroyed || io.isShutdown) return
+        try {
+            io.execute(task)
+        } catch (_: RejectedExecutionException) {
+        }
+    }
+
+    private fun activeGrid(view: View? = stack.lastOrNull()?.view): Grid? = when (view) {
+        is Grid -> view
+        is SearchScreen -> view.grid
+        else -> null
+    }
+
+    private fun hideKeyboard() {
+        val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager ?: return
+        val token = currentFocus?.windowToken ?: holder.windowToken ?: return
+        imm.hideSoftInputFromWindow(token, 0)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         window.requestFeature(android.view.Window.FEATURE_ACTION_BAR_OVERLAY)
@@ -361,9 +391,7 @@ class MainActivity : Activity() {
             })
     }
 
-    private fun refreshMenu() {
-        if (stack.lastOrNull()?.view !== search) invalidateOptionsMenu()
-    }
+    private fun refreshMenu() = invalidateOptionsMenu()
 
     // Folders
 
@@ -409,8 +437,8 @@ class MainActivity : Activity() {
         folders.values.filter { it.parent.equals(folder.path, ignoreCase = true) && (!isHidden(it.path) || isHidden(folder.path)) },
     )
 
-    private fun matches(text: String) = if (text.isEmpty()) emptyList() else folders.values
-        .filter { it.name.contains(text, ignoreCase = true) && (Lock.open || !isHidden(it.path)) }
+    private fun matches(text: String, includeHidden: Boolean) = if (text.isEmpty()) emptyList() else folders.values
+        .filter { it.name.contains(text, ignoreCase = true) && (includeHidden || !isHidden(it.path)) }
         .sortedWith(
             compareByDescending<Folder> { isPinned(it.path) }
                 .thenByDescending { it.name.startsWith(text, ignoreCase = true) }
@@ -445,7 +473,7 @@ class MainActivity : Activity() {
         push(Screen(Grid({ emptyList() }, src), "Trash"))
     }
 
-    private fun restoreFromTrash(items: List<Media>) = io.execute {
+    private fun restoreFromTrash(items: List<Media>) = Ops.io.execute {
         val values = ContentValues().apply { put(MediaStore.MediaColumns.IS_TRASHED, 0) }
         val ok = items.count { m -> runCatching { contentResolver.update(m.uri, values, null, null) > 0 }.getOrDefault(false) }
         runOnUiThread {
@@ -460,7 +488,7 @@ class MainActivity : Activity() {
             .setMessage(if (items.size == 1) "Permanently delete 1 item?" else "Permanently delete ${items.size} items?")
             .setNegativeButton("Cancel", null)
             .setPositiveButton("Delete") { _, _ ->
-                io.execute {
+                Ops.io.execute {
                     val ok = items.count { m -> runCatching { contentResolver.delete(m.uri, null, null) > 0 }.getOrDefault(false) }
                     runOnUiThread {
                         if (ok < items.size) toast("Couldn't delete some files")
@@ -471,7 +499,7 @@ class MainActivity : Activity() {
             .show()
     }
 
-    private fun emptyTrash(source: Source) = io.execute {
+    private fun emptyTrash(source: Source) = Ops.io.execute {
         val allTrashed = runCatching { source.fetchAll(contentResolver) }.getOrDefault(emptyList())
         runOnUiThread {
             if (allTrashed.isEmpty()) toast("Trash is empty") else deleteForever(allTrashed)
@@ -522,11 +550,12 @@ class MainActivity : Activity() {
     // Loading
 
     /** Shows MediaStore's folders first, then adds empty ones once the slower walk over storage finishes. */
-    private fun reindex() = io.execute {
-        val loaded = runCatching { queryMedia(contentResolver) }.getOrNull() ?: return@execute
+    private fun reindex() = runIo {
+        val loaded = runCatching { queryMedia(contentResolver) }.getOrNull() ?: return@runIo
         val index = buildFolders(loaded)
         val show = { found: MutableMap<String, Folder> ->
             runOnUiThread {
+                if (isDestroyed) return@runOnUiThread
                 rows = loaded
                 folders = found
                 changed()
@@ -542,10 +571,10 @@ class MainActivity : Activity() {
         source.loading = true
         val generation = source.generation
         val offset = source.items.size
-        io.execute {
+        runIo {
             val page = runCatching { source.fetch(contentResolver, offset, PAGE) }.getOrDefault(emptyList())
             runOnUiThread {
-                if (generation != source.generation) return@runOnUiThread
+                if (isDestroyed || generation != source.generation) return@runOnUiThread
                 source.items += page
                 source.finished(page, PAGE)
                 changed()
@@ -555,15 +584,16 @@ class MainActivity : Activity() {
 
     /** Reloads every open list after files moved or went to the trash. */
     private fun reload() {
+        if (isDestroyed) return
         reindex()
-        for (source in stack.mapNotNull { (it.view as? Grid)?.source ?: (it.view as? Viewer)?.source }.distinct()) {
+        for (source in stack.mapNotNull { activeGrid(it.view)?.source ?: (it.view as? Viewer)?.source }.distinct()) {
             val generation = ++source.generation
             val limit = max(source.items.size, PAGE)
             source.loading = true
-            io.execute {
+            runIo {
                 val fresh = runCatching { source.fetch(contentResolver, 0, limit) }.getOrNull()
                 runOnUiThread {
-                    if (generation != source.generation) return@runOnUiThread
+                    if (isDestroyed || generation != source.generation) return@runOnUiThread
                     if (fresh != null) {
                         source.items.clear()
                         source.items += fresh
@@ -577,7 +607,8 @@ class MainActivity : Activity() {
 
     private fun changed() {
         for (screen in stack.toList()) {
-            (screen.view as? Grid)?.refresh()
+            activeGrid(screen.view)?.refresh()
+            (screen.view as? SearchScreen)?.updateStatus()
             (screen.view as? Viewer)?.let { if (it.source.items.isEmpty()) pop() else it.refresh() }
         }
     }
@@ -800,63 +831,180 @@ class MainActivity : Activity() {
             .show()
     }
 
-    private fun moveFolders(chosen: List<Folder>, targetParent: String, onDone: (() -> Unit)? = null) = io.execute {
+    private inner class BusyProgress(initial: String) {
+        private var dialog: AlertDialog? = null
+        private var label: TextView? = null
+        private var closed = false
+        private var current = initial
+        private val showTask = Runnable {
+            if (closed || isDestroyed || isFinishing) return@Runnable
+            val text = TextView(this@MainActivity).apply {
+                this.text = current
+                textSize = 15f
+                setPadding(dp(16), 0, 0, 0)
+            }
+            label = text
+            val row = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(24), dp(20), dp(24), dp(20))
+                addView(ProgressBar(context))
+                addView(text)
+            }
+            dialog = AlertDialog.Builder(this@MainActivity)
+                .setView(row)
+                .setCancelable(false)
+                .show()
+        }
+
+        init {
+            mainHandler.postDelayed(showTask, 250)
+        }
+
+        fun update(message: String) {
+            current = message
+            mainHandler.post { label?.text = message }
+        }
+
+        fun dismiss() {
+            closed = true
+            mainHandler.removeCallbacks(showTask)
+            mainHandler.post {
+                if (!isDestroyed) runCatching { dialog?.dismiss() }
+                dialog = null
+                label = null
+            }
+        }
+    }
+
+    private fun uniqueFile(dir: File, name: String): File {
+        var candidate = File(dir, name)
+        if (!candidate.exists()) return candidate
+        val dot = name.lastIndexOf('.')
+        val stem = if (dot > 0) name.substring(0, dot) else name
+        val ext = if (dot > 0) name.substring(dot) else ""
+        var n = 1
+        while (candidate.exists()) {
+            candidate = File(dir, "$stem ($n)$ext")
+            n++
+        }
+        return candidate
+    }
+
+    private fun mergeDirs(src: File, dst: File): Int {
+        if (!dst.exists() && !dst.mkdirs()) return 1
         var failed = 0
-        var kept = 0
-        val movedMap = ArrayList<Pair<String, String>>()
-        for (folder in chosen) {
-            val destBase = targetParent + folder.name + "/"
-            if (destBase.equals(folder.path, ignoreCase = true) || destBase.isUnder(folder.path)) continue
-            val items = rows.filter { it.path.isUnder(folder.path) }
-            if (items.isEmpty()) {
+        for (child in src.listFiles().orEmpty()) {
+            val target = if (child.isDirectory) File(dst, child.name) else uniqueFile(dst, child.name)
+            if (child.isDirectory) {
+                if (!target.exists() && child.renameTo(target)) continue
+                failed += mergeDirs(child, target)
+            } else if (!child.renameTo(target)) {
+                failed++
+            }
+        }
+        src.delete()
+        return failed
+    }
+
+    private fun scanPaths(paths: Collection<String>) {
+        val unique = paths.filter { it.isNotEmpty() }.distinct()
+        if (unique.isEmpty()) return
+        val latch = CountDownLatch(unique.size)
+        MediaScannerConnection.scanFile(applicationContext, unique.toTypedArray(), null) { _, _ -> latch.countDown() }
+        runCatching { latch.await(30, TimeUnit.SECONDS) }
+    }
+
+    private fun updateFolderPrefs(moves: List<Pair<String, String>>) {
+        for ((oldPath, newPath) in moves) {
+            for (i in hidden.indices) {
+                if (hidden[i].isUnder(oldPath)) hidden[i] = newPath + hidden[i].substring(oldPath.length)
+            }
+            for (i in pinned.indices) {
+                if (pinned[i].isUnder(oldPath)) pinned[i] = newPath + pinned[i].substring(oldPath.length)
+            }
+        }
+        prefs.edit()
+            .putString(KEY_HIDDEN, hidden.joinToString("\n"))
+            .putString(KEY_PINNED, pinned.joinToString("\n"))
+            .apply()
+    }
+
+    private fun moveFolders(chosen: List<Folder>, targetParent: String, onDone: (() -> Unit)? = null) {
+        val busy = BusyProgress("Moving folders…")
+        Ops.io.execute {
+            var failed = 0
+            val movedMap = ArrayList<Pair<String, String>>()
+            val toScan = LinkedHashSet<String>()
+            for (folder in chosen) {
+                val destBase = targetParent + folder.name + "/"
+                if (destBase.equals(folder.path, ignoreCase = true) || destBase.isUnder(folder.path)) continue
                 val srcDir = File(storage, folder.path)
                 val dstDir = File(storage, destBase)
                 dstDir.parentFile?.mkdirs()
-                if (!srcDir.renameTo(dstDir)) {
-                    if (dstDir.mkdirs() || dstDir.isDirectory) {
-                        if (prune(srcDir)) kept++
-                    } else {
-                        failed++
-                    }
+                val ok = if (!dstDir.exists() && srcDir.renameTo(dstDir)) {
+                    true
+                } else {
+                    mergeDirs(srcDir, dstDir) == 0
                 }
-                movedMap += folder.path to destBase
-            } else {
-                var folderFailed = 0
-                for (media in items) {
-                    val newPath = destBase + media.path.substring(folder.path.length)
-                    val ok = runCatching {
-                        contentResolver.update(media.uri, ContentValues().apply { put(MediaStore.MediaColumns.RELATIVE_PATH, newPath) }, null, null) > 0
-                    }.onFailure { Log.w("Veil", "Moving ${media.uri} failed", it) }.getOrDefault(false)
-                    if (!ok) folderFailed++
-                }
-                failed += folderFailed
-                if (folderFailed == 0) {
-                    if (prune(File(storage, folder.path))) kept++
+                if (ok) {
                     movedMap += folder.path to destBase
+                    toScan += srcDir.absolutePath
+                    toScan += dstDir.absolutePath
+                } else {
+                    failed++
                 }
+            }
+            if (toScan.isNotEmpty()) {
+                busy.update("Updating library…")
+                scanPaths(toScan)
+            }
+            busy.dismiss()
+            runOnUiThread {
+                if (isDestroyed) return@runOnUiThread
+                if (movedMap.isNotEmpty()) {
+                    updateFolderPrefs(movedMap)
+                    val pairs = movedMap.toList()
+                    recordUndo(
+                        "move",
+                        undo = { performBatchFolderMove(pairs.map { it.second to it.first }) },
+                        redo = { performBatchFolderMove(pairs) },
+                    )
+                }
+                if (failed > 0) toast("Couldn't move some files")
+                onDone?.invoke()
+                reload()
             }
         }
-        runOnUiThread {
-            if (movedMap.isNotEmpty()) {
-                for ((oldPath, newPath) in movedMap) {
-                    for (i in hidden.indices) {
-                        if (hidden[i].isUnder(oldPath)) hidden[i] = newPath + hidden[i].substring(oldPath.length)
-                    }
-                    for (i in pinned.indices) {
-                        if (pinned[i].isUnder(oldPath)) pinned[i] = newPath + pinned[i].substring(oldPath.length)
-                    }
+    }
+
+    private fun performBatchFolderMove(pairs: List<Pair<String, String>>) {
+        val busy = BusyProgress("Moving folders…")
+        Ops.io.execute {
+            val moved = ArrayList<Pair<String, String>>()
+            val toScan = LinkedHashSet<String>()
+            for ((oldPath, newPath) in pairs) {
+                val srcDir = File(storage, oldPath)
+                val dstDir = File(storage, newPath)
+                if (!srcDir.exists()) continue
+                dstDir.parentFile?.mkdirs()
+                val ok = (!dstDir.exists() && srcDir.renameTo(dstDir)) || mergeDirs(srcDir, dstDir) == 0
+                if (ok) {
+                    moved += oldPath to newPath
+                    toScan += srcDir.absolutePath
+                    toScan += dstDir.absolutePath
                 }
-                prefs.edit()
-                    .putString(KEY_HIDDEN, hidden.joinToString("\n"))
-                    .putString(KEY_PINNED, pinned.joinToString("\n"))
-                    .apply()
             }
-            when {
-                failed > 0 -> toast("Couldn't move some files")
-                kept > 0 -> toast("Moved media; kept source folder with non-media files")
+            if (toScan.isNotEmpty()) {
+                busy.update("Updating library…")
+                scanPaths(toScan)
             }
-            onDone?.invoke()
-            reload()
+            busy.dismiss()
+            runOnUiThread {
+                if (isDestroyed) return@runOnUiThread
+                if (moved.isNotEmpty()) updateFolderPrefs(moved)
+                reload()
+            }
         }
     }
 
@@ -883,78 +1031,139 @@ class MainActivity : Activity() {
             .show()
     }
 
-    private fun performFolderMove(oldPath: String, newPath: String, record: Boolean = false, onDone: (() -> Unit)? = null): Unit = io.execute {
-        val items = rows.filter { it.path.isUnder(oldPath) }
-        var failed = 0
-        var kept = false
-        if (items.isEmpty()) {
+    private fun performFolderMove(oldPath: String, newPath: String, record: Boolean = false, onDone: (() -> Unit)? = null) {
+        val busy = BusyProgress("Renaming folder…")
+        Ops.io.execute {
             val srcDir = File(storage, oldPath)
             val dstDir = File(storage, newPath)
             dstDir.parentFile?.mkdirs()
-            if (!srcDir.renameTo(dstDir)) {
-                if (dstDir.mkdirs() || dstDir.isDirectory) kept = prune(srcDir) else failed++
+            val failed = if (!dstDir.exists() && srcDir.renameTo(dstDir)) {
+                0
+            } else {
+                mergeDirs(srcDir, dstDir)
             }
-        } else {
-            for (media in items) {
-                val target = newPath + media.path.substring(oldPath.length)
-                val ok = runCatching {
-                    contentResolver.update(media.uri, ContentValues().apply { put(MediaStore.MediaColumns.RELATIVE_PATH, target) }, null, null) > 0
-                }.onFailure { Log.w("Veil", "Moving ${media.uri} failed", it) }.getOrDefault(false)
-                if (!ok) failed++
-            }
-            if (failed == 0) kept = prune(File(storage, oldPath))
-        }
-        runOnUiThread {
-            if (failed == 0) {
-                for (i in hidden.indices) if (hidden[i].isUnder(oldPath)) hidden[i] = newPath + hidden[i].substring(oldPath.length)
-                for (i in pinned.indices) if (pinned[i].isUnder(oldPath)) pinned[i] = newPath + pinned[i].substring(oldPath.length)
-                prefs.edit().putString(KEY_HIDDEN, hidden.joinToString("\n")).putString(KEY_PINNED, pinned.joinToString("\n")).apply()
-                if (record) {
-                    recordUndo("rename", { performFolderMove(newPath, oldPath) }, { performFolderMove(oldPath, newPath) })
+            busy.update("Updating library…")
+            scanPaths(listOf(srcDir.absolutePath, dstDir.absolutePath))
+            busy.dismiss()
+            runOnUiThread {
+                if (isDestroyed) return@runOnUiThread
+                if (failed == 0) {
+                    updateFolderPrefs(listOf(oldPath to newPath))
+                    if (record) {
+                        recordUndo("rename", { performFolderMove(newPath, oldPath) }, { performFolderMove(oldPath, newPath) })
+                    }
+                } else {
+                    toast("Couldn't move some files")
                 }
+                onDone?.invoke()
+                reload()
             }
-            when {
-                failed > 0 -> toast("Couldn't move some files")
-                kept -> toast("Moved media; kept source folder with non-media files")
-            }
-            onDone?.invoke()
-            reload()
         }
     }
 
-    private fun move(items: List<Media>, path: String, record: Boolean = true) = io.execute {
-        val moved = ArrayList<Pair<Uri, String>>()
-        var failed = 0
-        for (media in items) {
-            val ok = runCatching {
-                contentResolver.update(media.uri, ContentValues().apply { put(MediaStore.MediaColumns.RELATIVE_PATH, path) }, null, null) > 0
-            }.onFailure { Log.w("Veil", "Moving ${media.uri} failed", it) }.getOrDefault(false)
-            if (ok) moved += media.uri to media.path else failed++
-        }
-        runOnUiThread {
-            if (failed > 0) toast("Couldn't move some files")
-            if (record && moved.isNotEmpty()) {
-                recordUndo(
-                    "move",
-                    undo = {
-                        io.execute {
-                            for ((uri, oldPath) in moved) {
-                                runCatching { contentResolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.RELATIVE_PATH, oldPath) }, null, null) }
-                            }
-                            runOnUiThread { reload() }
-                        }
-                    },
-                    redo = {
-                        io.execute {
-                            for ((uri, _) in moved) {
-                                runCatching { contentResolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.RELATIVE_PATH, path) }, null, null) }
-                            }
-                            runOnUiThread { reload() }
-                        }
-                    },
-                )
+    private fun moveFilesByPath(pairs: List<Pair<String, String>>) {
+        val busy = BusyProgress("Moving ${pairs.size} items…")
+        Ops.io.execute {
+            val affectedDirs = LinkedHashSet<String>()
+            val scannedFiles = ArrayList<String>()
+            var done = 0
+            for ((from, to) in pairs) {
+                val src = File(from)
+                val dst = File(to)
+                if (!src.exists()) continue
+                dst.parentFile?.mkdirs()
+                val finalDst = if (dst.exists()) uniqueFile(dst.parentFile!!, dst.name) else dst
+                if (src.renameTo(finalDst)) {
+                    src.parentFile?.absolutePath?.let(affectedDirs::add)
+                    finalDst.parentFile?.absolutePath?.let(affectedDirs::add)
+                    if (pairs.size <= 20) {
+                        scannedFiles += src.absolutePath
+                        scannedFiles += finalDst.absolutePath
+                    }
+                }
+                done++
+                if (done % 100 == 0) busy.update("Moving $done / ${pairs.size}…")
             }
-            reload()
+            busy.update("Updating library…")
+            scanPaths(if (pairs.size <= 20) scannedFiles else affectedDirs)
+            busy.dismiss()
+            runOnUiThread { if (!isDestroyed) reload() }
+        }
+    }
+
+    private fun move(items: List<Media>, path: String, record: Boolean = true) {
+        val busy = BusyProgress("Moving ${items.size} items…")
+        Ops.io.execute {
+            val destDir = File(storage, path).apply { mkdirs() }
+            val movedFiles = ArrayList<Pair<String, String>>()
+            val movedUris = ArrayList<Pair<Uri, String>>()
+            val affectedDirs = LinkedHashSet<String>()
+            var failed = 0
+            var done = 0
+            for (media in items) {
+                if (media.path.equals(path, ignoreCase = true)) {
+                    done++
+                    continue
+                }
+                val srcFile = File(storage, media.path + media.name)
+                if (srcFile.exists()) {
+                    val dstFile = uniqueFile(destDir, media.name)
+                    if (srcFile.renameTo(dstFile)) {
+                        movedFiles += srcFile.absolutePath to dstFile.absolutePath
+                        srcFile.parentFile?.absolutePath?.let(affectedDirs::add)
+                        affectedDirs += destDir.absolutePath
+                    } else {
+                        val ok = runCatching {
+                            contentResolver.update(media.uri, ContentValues().apply { put(MediaStore.MediaColumns.RELATIVE_PATH, path) }, null, null) > 0
+                        }.onFailure { Log.w("Veil", "Moving ${media.uri} failed", it) }.getOrDefault(false)
+                        if (ok) movedUris += media.uri to media.path else failed++
+                    }
+                } else {
+                    val ok = runCatching {
+                        contentResolver.update(media.uri, ContentValues().apply { put(MediaStore.MediaColumns.RELATIVE_PATH, path) }, null, null) > 0
+                    }.onFailure { Log.w("Veil", "Moving ${media.uri} failed", it) }.getOrDefault(false)
+                    if (ok) movedUris += media.uri to media.path else failed++
+                }
+                done++
+                if (done % 100 == 0) busy.update("Moving $done / ${items.size}…")
+            }
+            if (movedFiles.isNotEmpty()) {
+                busy.update("Updating library…")
+                if (movedFiles.size <= 20) {
+                    scanPaths(movedFiles.flatMap { listOf(it.first, it.second) })
+                } else {
+                    scanPaths(affectedDirs)
+                }
+            }
+            busy.dismiss()
+            runOnUiThread {
+                if (isDestroyed) return@runOnUiThread
+                if (failed > 0) toast("Couldn't move some files")
+                if (record && (movedFiles.isNotEmpty() || movedUris.isNotEmpty())) {
+                    recordUndo(
+                        "move",
+                        undo = {
+                            if (movedFiles.isNotEmpty()) moveFilesByPath(movedFiles.map { it.second to it.first })
+                            if (movedUris.isNotEmpty()) Ops.io.execute {
+                                for ((uri, oldPath) in movedUris) {
+                                    runCatching { contentResolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.RELATIVE_PATH, oldPath) }, null, null) }
+                                }
+                                runOnUiThread { if (!isDestroyed) reload() }
+                            }
+                        },
+                        redo = {
+                            if (movedFiles.isNotEmpty()) moveFilesByPath(movedFiles)
+                            if (movedUris.isNotEmpty()) Ops.io.execute {
+                                for ((uri, _) in movedUris) {
+                                    runCatching { contentResolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.RELATIVE_PATH, path) }, null, null) }
+                                }
+                                runOnUiThread { if (!isDestroyed) reload() }
+                            }
+                        },
+                    )
+                }
+                reload()
+            }
         }
     }
 
@@ -966,7 +1175,7 @@ class MainActivity : Activity() {
         val ids = media.mapTo(HashSet()) { it.id }
         val items = if (chosen.isEmpty()) media else rows.filter { m -> m.id in ids || chosen.any { m.path.isUnder(it.path) } }
         val run = {
-            io.execute {
+            Ops.io.execute {
                 val values = ContentValues().apply { put(MediaStore.MediaColumns.IS_TRASHED, 1) }
                 val trashedUris = ArrayList<Uri>()
                 // MediaProvider only trashes items one URI at a time.
@@ -979,17 +1188,17 @@ class MainActivity : Activity() {
                 runOnUiThread {
                     if (trashedUris.isNotEmpty()) {
                         val restore = {
-                            io.execute {
+                            Ops.io.execute {
                                 val v = ContentValues().apply { put(MediaStore.MediaColumns.IS_TRASHED, 0) }
                                 for (u in trashedUris) runCatching { contentResolver.update(u, v, null, null) }
-                                runOnUiThread { reload() }
+                                runOnUiThread { if (!isDestroyed) reload() }
                             }
                         }
                         val retrash = {
-                            io.execute {
+                            Ops.io.execute {
                                 val v = ContentValues().apply { put(MediaStore.MediaColumns.IS_TRASHED, 1) }
                                 for (u in trashedUris) runCatching { contentResolver.update(u, v, null, null) }
-                                runOnUiThread { reload() }
+                                runOnUiThread { if (!isDestroyed) reload() }
                             }
                         }
                         recordUndo("delete", restore, retrash)
@@ -1032,14 +1241,17 @@ class MainActivity : Activity() {
     // Screens
 
     private fun push(screen: Screen) {
-        (stack.lastOrNull()?.view as? Grid)?.mode?.finish()
+        hideKeyboard()
+        activeGrid()?.mode?.finish()
         stack += screen
         show()
     }
 
     private fun pop() {
+        hideKeyboard()
         val top = stack.removeLastOrNull() ?: return finish()
         (top.view as? Viewer)?.stop()
+        (top.view as? SearchScreen)?.cancel()
         if (top.view === all) all = null
         if (top.hidden && stack.none { it.hidden }) {
             Lock.until = 0
@@ -1049,13 +1261,13 @@ class MainActivity : Activity() {
     }
 
     private fun back() {
-        val grid = stack.lastOrNull()?.view as? Grid
+        val grid = activeGrid()
         if (grid?.mode != null) grid.mode?.finish() else pop()
     }
 
     /** Takes over back only when it should do something other than leave Veil. */
     private fun updateBack() {
-        val needed = stack.size > 1 || viewing || (stack.lastOrNull()?.view as? Grid)?.mode != null
+        val needed = stack.size > 1 || viewing || activeGrid()?.mode != null
         if (needed == backRegistered) return
         if (needed) onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, backCallback)
         else onBackInvokedDispatcher.unregisterOnBackInvokedCallback(backCallback)
@@ -1077,37 +1289,8 @@ class MainActivity : Activity() {
         setRecentsScreenshotEnabled(stack.none { it.hidden })
         updateBack()
         pad()
-        // Grids share one menu kind, since rebuilding the menu would drop an expanded search field.
-        val kind = when (val view = top.view) {
-            is Viewer -> if ((view.media?.id ?: -1) < 0) 1 else 2
-            is Grid -> when {
-                view.source?.trashedOnly == true -> 6
-                top.folder != null -> 5
-                top.parent != null -> 3
-                else -> 4
-            }
-            else -> 0
-        }
-        if (kind != menuKind) {
-            menuKind = kind
-            invalidateOptionsMenu()
-        } else {
-            syncSearch()
-        }
-    }
-
-    private fun syncSearch() {
-        val item = searchItem ?: return
-        if (stack.last().view !== search) {
-            item.collapseActionView()
-            return
-        }
-        if (expanding || item.isActionViewExpanded) return
-        item.expandActionView()
-        (item.actionView as SearchView).apply {
-            setQuery(searchText, false)
-            if (searchText.isNotEmpty()) clearFocus()
-        }
+        invalidateOptionsMenu()
+        (top.view as? SearchScreen)?.onShown()
     }
 
     private fun pad() {
@@ -1128,8 +1311,17 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun openSearch() {
+        val current = stack.lastOrNull()?.view as? SearchScreen
+        if (current != null) {
+            current.focusInput()
+            return
+        }
+        val secret = stack.any { it.hidden }
+        push(Screen(SearchScreen(secret), title = "Search", hidden = secret))
+    }
+
     override fun onCreateOptionsMenu(menu: Menu): Boolean {
-        searchItem = null
         val top = stack.lastOrNull() ?: return true
         when (val view = top.view) {
             is Viewer -> {
@@ -1141,43 +1333,8 @@ class MainActivity : Activity() {
                 }
             }
             is Grid -> {
-                val field = SearchView(this).apply {
-                    queryHint = "Search"
-                    setOnQueryTextListener(object : SearchView.OnQueryTextListener {
-                        override fun onQueryTextChange(text: String): Boolean {
-                            // Collapsing the field clears it, which must not drop the query while a result is open.
-                            if (text.trim() == searchText || stack.lastOrNull()?.view !== search) return true
-                            searchText = text.trim()
-                            search?.source = null
-                            return true
-                        }
-
-                        override fun onQueryTextSubmit(text: String): Boolean {
-                            clearFocus()
-                            runSearch(text.trim())
-                            return true
-                        }
-                    })
-                }
-                searchItem = menu.add(0, SEARCH, 0, "Search").setIcon(R.drawable.ic_search).setActionView(field).apply {
-                    setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS or MenuItem.SHOW_AS_ACTION_COLLAPSE_ACTION_VIEW)
-                    setOnActionExpandListener(object : MenuItem.OnActionExpandListener {
-                        override fun onMenuItemActionExpand(item: MenuItem): Boolean {
-                            if (stack.last().view !== search) {
-                                searchText = ""
-                                search = Grid({ matches(searchText) }, null)
-                                expanding = true
-                                push(Screen(search!!))
-                                expanding = false
-                            }
-                            return true
-                        }
-
-                        override fun onMenuItemActionCollapse(item: MenuItem): Boolean {
-                            if (stack.lastOrNull()?.view === search) pop()
-                            return true
-                        }
-                    })
+                if (view.source?.trashedOnly != true) {
+                    menu.add(0, SEARCH, 0, "Search").setIcon(R.drawable.ic_search).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
                 }
                 if (undoStack.isNotEmpty()) menu.add(0, UNDO, 0, "Undo").setIcon(R.drawable.ic_undo).setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM)
                 if (redoStack.isNotEmpty()) menu.add(0, REDO, 0, "Redo").setIcon(R.drawable.ic_redo).setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM)
@@ -1194,7 +1351,12 @@ class MainActivity : Activity() {
                     menu.add(0, TRASH, 0, "Trash")
                 }
                 menu.add(0, SETTINGS, 0, "Settings")
-                if (view === search) field.post(::syncSearch)
+            }
+            is SearchScreen -> {
+                if (undoStack.isNotEmpty()) menu.add(0, UNDO, 0, "Undo").setIcon(R.drawable.ic_undo).setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM)
+                if (redoStack.isNotEmpty()) menu.add(0, REDO, 0, "Redo").setIcon(R.drawable.ic_redo).setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM)
+                menu.add(0, SELECT_ALL, 0, "Select all")
+                menu.add(0, SETTINGS, 0, "Settings")
             }
         }
         return true
@@ -1203,12 +1365,13 @@ class MainActivity : Activity() {
     override fun onOptionsItemSelected(item: MenuItem): Boolean {
         when (item.itemId) {
             android.R.id.home -> pop()
+            SEARCH -> openSearch()
             SETTINGS -> push(Screen(settingsView(), "Settings"))
             UNDO -> doUndo()
             REDO -> doRedo()
             TRASH -> openTrash()
-            EMPTY_TRASH -> (stack.lastOrNull()?.view as? Grid)?.source?.let(::emptyTrash)
-            SELECT_ALL -> (stack.lastOrNull()?.view as? Grid)?.selectAll()
+            EMPTY_TRASH -> activeGrid()?.source?.let(::emptyTrash)
+            SELECT_ALL -> activeGrid()?.selectAll()
             NEW_FOLDER -> stack.last().parent?.let(::createFolder)
             RENAME_FOLDER -> stack.last().folder?.let { folder ->
                 val screen = stack.last()
@@ -1228,13 +1391,162 @@ class MainActivity : Activity() {
         return true
     }
 
-    private fun runSearch(text: String) {
-        val grid = search ?: return
-        io.execute {
-            val byFile = rows.byFile()
-            val ids = runCatching { immichPaths(contentResolver, text) }.getOrDefault(emptyList())
-                .mapNotNull { byFile.match(it)?.id }.distinct()
-            runOnUiThread { if (searchText == text && search === grid) grid.source = Source(visibleSelection(), visibleArgs(), ids) }
+    private inner class SearchScreen(private val includeHidden: Boolean) : LinearLayout(this@MainActivity) {
+        var query = ""
+            private set
+        private var seq = 0
+        private var signal: CancellationSignal? = null
+        private var searching = false
+        private var firstShow = true
+        private val pending = Runnable { runRemote(query) }
+
+        val grid: Grid = Grid({ matches(query, includeHidden) }, null)
+        private val clearBtn: TextView
+        private val status: TextView
+        private val input: EditText
+
+        init {
+            orientation = VERTICAL
+
+            val barBg = GradientDrawable().apply {
+                setColor(0xFF222222.toInt())
+                cornerRadius = dp(12).toFloat()
+            }
+            input = EditText(context).apply {
+                hint = "Search folders and photos"
+                setTextColor(Color.WHITE)
+                setHintTextColor(0x99FFFFFF.toInt())
+                background = null
+                setSingleLine()
+                inputType = InputType.TYPE_CLASS_TEXT
+                imeOptions = EditorInfo.IME_ACTION_SEARCH
+                setPadding(dp(14), dp(10), dp(8), dp(10))
+                setOnEditorActionListener { _, actionId, event ->
+                    if (actionId == EditorInfo.IME_ACTION_SEARCH || event?.keyCode == KeyEvent.KEYCODE_ENTER) {
+                        removeCallbacks(pending)
+                        hideKeyboard()
+                        if (query.isNotEmpty()) runRemote(query)
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+            clearBtn = TextView(context).apply {
+                text = "✕"
+                textSize = 16f
+                setTextColor(0xCCFFFFFF.toInt())
+                gravity = Gravity.CENTER
+                setPadding(dp(12), dp(8), dp(14), dp(8))
+                visibility = GONE
+                setOnClickListener {
+                    input.setText("")
+                    focusInput()
+                }
+            }
+            val bar = LinearLayout(context).apply {
+                orientation = HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = barBg
+                addView(input, LayoutParams(0, -2, 1f))
+                addView(clearBtn, LayoutParams(-2, -2))
+            }
+            addView(bar, LayoutParams(-1, -2).apply { setMargins(dp(12), dp(8), dp(12), dp(8)) })
+
+            status = TextView(context).apply {
+                setTextColor(0x99FFFFFF.toInt())
+                textSize = 13f
+                setPadding(dp(16), dp(2), dp(16), dp(8))
+                visibility = GONE
+            }
+            addView(status, LayoutParams(-1, -2))
+            addView(grid, LayoutParams(-1, 0, 1f))
+
+            input.addTextChangedListener(object : TextWatcher {
+                override fun afterTextChanged(s: Editable) {
+                    val next = s.toString().trim()
+                    clearBtn.visibility = if (s.isEmpty()) GONE else VISIBLE
+                    if (next == query) return
+                    query = next
+                    removeCallbacks(pending)
+                    signal?.cancel()
+                    grid.refresh()
+                    if (query.isEmpty()) {
+                        seq++
+                        searching = false
+                        grid.source = null
+                        updateStatus()
+                    } else {
+                        searching = true
+                        updateStatus()
+                        postDelayed(pending, 350)
+                    }
+                }
+                override fun beforeTextChanged(s: CharSequence, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence, start: Int, before: Int, count: Int) {}
+            })
+        }
+
+        fun onShown() {
+            if (firstShow) {
+                firstShow = false
+                focusInput()
+            } else {
+                input.clearFocus()
+            }
+        }
+
+        fun focusInput() {
+            input.requestFocus()
+            input.setSelection(input.text.length)
+            input.post {
+                val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
+                imm?.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT)
+            }
+        }
+
+        fun cancel() {
+            removeCallbacks(pending)
+            signal?.cancel()
+        }
+
+        private fun runRemote(text: String) {
+            val mySeq = ++seq
+            signal?.cancel()
+            val sig = CancellationSignal().also { signal = it }
+            searching = true
+            updateStatus()
+            runIo {
+                val byFile = rows.byFile()
+                val ids = runCatching { immichPaths(contentResolver, text, sig) }.getOrDefault(emptyList())
+                    .mapNotNull { byFile.match(it)?.id }.distinct()
+                runOnUiThread {
+                    if (isDestroyed || mySeq != seq) return@runOnUiThread
+                    searching = false
+                    grid.source = if (ids.isEmpty()) null else Source(
+                        if (includeHidden) MEDIA else visibleSelection(),
+                        if (includeHidden) null else visibleArgs(),
+                        ids,
+                    )
+                    updateStatus()
+                }
+            }
+        }
+
+        fun updateStatus() {
+            val hasResults = grid.adapter.count > 0
+            when {
+                query.isEmpty() -> status.visibility = GONE
+                searching -> {
+                    status.text = "Searching…"
+                    status.visibility = VISIBLE
+                }
+                !hasResults -> {
+                    status.text = "No matches"
+                    status.visibility = VISIBLE
+                }
+                else -> status.visibility = GONE
+            }
         }
     }
 
@@ -1505,7 +1817,7 @@ class MainActivity : Activity() {
             if (src != null && src.more) {
                 val gen = ++src.generation
                 src.loading = true
-                io.execute {
+                runIo {
                     val allItems = runCatching { src.fetchAll(contentResolver) }.getOrNull()
                     runOnUiThread {
                         if (gen != src.generation) return@runOnUiThread
@@ -1598,7 +1910,8 @@ class MainActivity : Activity() {
             image.setImageBitmap(cached)
             if (item == null || cached != null) return
             val s = CancellationSignal().also { signal = it }
-            thumbIo.execute {
+            if (isDestroyed || thumbIo.isShutdown) return
+            try { thumbIo.execute {
                 if (s.isCanceled) return@execute
                 val bitmap = try {
                     contentResolver.loadThumbnail(item.uri, Size(thumbSize, thumbSize), s)
@@ -1607,7 +1920,7 @@ class MainActivity : Activity() {
                 } ?: return@execute
                 thumbs.put(item.id, bitmap)
                 image.post { if (media?.uri == item.uri) image.setImageBitmap(bitmap) }
-            }
+            } } catch (_: RejectedExecutionException) {}
         }
     }
 }

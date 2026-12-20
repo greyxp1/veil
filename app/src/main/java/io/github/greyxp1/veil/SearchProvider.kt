@@ -13,7 +13,7 @@ import java.net.URL
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
-private const val TIMEOUT_MS = 2_000
+private const val TIMEOUT_MS = 5_000
 private const val OCR_LIMIT = 100
 private const val SMART_LIMIT = 50
 
