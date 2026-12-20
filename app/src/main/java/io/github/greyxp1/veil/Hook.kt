@@ -5,7 +5,6 @@ import android.database.Cursor
 import android.database.MatrixCursor
 import android.database.MergeCursor
 import android.database.sqlite.SQLiteQueryBuilder
-import android.net.Uri
 import android.os.Binder
 import android.os.Bundle
 import android.os.CancellationSignal
@@ -65,17 +64,9 @@ private class State(
         }
     }
 
-    private val byFile by lazy { rows.associateBy { (it.path + it.name).lowercase() } }
+    private val byFile by lazy { rows.byFile() }
 
-    /** Finds the row whose relative path is the longest suffix of a server path. */
-    fun match(serverPath: String): Media? {
-        var slash = serverPath.indexOf('/')
-        while (slash >= 0) {
-            byFile[serverPath.substring(slash + 1).lowercase()]?.let { return it }
-            slash = serverPath.indexOf('/', slash + 1)
-        }
-        return null
-    }
+    fun match(serverPath: String) = byFile.match(serverPath)
 
     fun folder(path: String) = folders[path.lowercase()]
 }
@@ -206,8 +197,8 @@ class Hook : IXposedHookLoadPackage {
                     "id" -> "$DEVICE_FOLDERS:$SET_PREFIX${folder.path}"
                     "display_name" -> folder.name
                     "media_count" -> folder.count
-                    "media_cover_id" -> folder.cover.toString()
-                    "date_taken_millis" -> folder.date
+                    "media_cover_id" -> folder.cover?.id?.toString()
+                    "date_taken_millis" -> folder.cover?.date
                     else -> null
                 }
             })
@@ -295,10 +286,7 @@ class Hook : IXposedHookLoadPackage {
 
     /** Asks Veil's own process for Immich matches, since MediaProvider cannot reach the network. */
     private fun immichSearch(text: String, signal: CancellationSignal?): List<String> = try {
-        val uri = Uri.Builder().scheme("content").authority(SEARCH_AUTHORITY).appendQueryParameter("q", text).build()
-        AndroidAppHelper.currentApplication().contentResolver.query(uri, null, null, null, null, signal)?.use {
-            buildList { while (it.moveToNext()) add(it.getString(0)) }
-        }.orEmpty()
+        immichPaths(AndroidAppHelper.currentApplication().contentResolver, text, signal)
     } catch (t: Throwable) {
         log("Immich search failed", t)
         emptyList()
@@ -320,7 +308,7 @@ class Hook : IXposedHookLoadPackage {
         }
         val cursor = MatrixCursor(arrayOf("media_set_id", "display_text", "type", "media_cover_id"))
         for (folder in matches.take(SUGGESTION_LIMIT)) {
-            cursor.addRow(arrayOf(SET_PREFIX + folder.path, folder.name, SUGGESTION_ALBUM, folder.cover.toString()))
+            cursor.addRow(arrayOf(SET_PREFIX + folder.path, folder.name, SUGGESTION_ALBUM, folder.cover?.id?.toString()))
         }
         return cursor
     }
@@ -333,5 +321,3 @@ private fun value(c: Cursor, i: Int): Any? = when (c.getType(i)) {
     Cursor.FIELD_TYPE_BLOB -> c.getBlob(i)
     else -> null
 }
-
-private fun escapeLike(s: String) = s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")

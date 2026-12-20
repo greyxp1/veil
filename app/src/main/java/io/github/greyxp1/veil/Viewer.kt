@@ -1,0 +1,245 @@
+package io.github.greyxp1.veil
+
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.ValueAnimator
+import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.RectF
+import android.graphics.ImageDecoder
+import android.graphics.drawable.AnimatedImageDrawable
+import android.graphics.drawable.BitmapDrawable
+import android.graphics.drawable.Drawable
+import android.os.CancellationSignal
+import android.util.Size
+import android.view.GestureDetector
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.MediaController
+import android.widget.VideoView
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+
+private const val MAX_ZOOM = 8f
+
+/** Full screen pager over a [Source] with pinch zoom for images and playback for videos. */
+class Viewer(private val activity: MainActivity, val source: Source, private var index: Int) : FrameLayout(activity) {
+    private val pages = MutableList(3) { Page() }
+    private var offset = 0f
+    private var dragging = false
+    private var settling: ValueAnimator? = null
+    private val current get() = pages[1]
+    val media get() = source.items.getOrNull(index)
+
+    private val scaler = ScaleGestureDetector(activity, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+        override fun onScale(d: ScaleGestureDetector) = true.also { current.zoom(d.scaleFactor, d.focusX, d.focusY) }
+    })
+
+    private val gestures = GestureDetector(activity, object : GestureDetector.SimpleOnGestureListener() {
+        override fun onDown(e: MotionEvent) = true
+
+        override fun onScroll(e1: MotionEvent?, e2: MotionEvent, dx: Float, dy: Float): Boolean {
+            if (scaler.isInProgress || current.zoomed) {
+                current.pan(dx, dy)
+            } else {
+                dragging = true
+                offset -= dx
+                place()
+            }
+            return true
+        }
+
+        override fun onFling(e1: MotionEvent?, e2: MotionEvent, vx: Float, vy: Float): Boolean {
+            if (dragging && abs(vx) > abs(vy)) settle(if (vx < 0) 1 else -1)
+            return true
+        }
+
+        override fun onDoubleTap(e: MotionEvent) = true.also { current.toggleZoom(e.x, e.y) }
+
+        override fun onSingleTapConfirmed(e: MotionEvent) = true.also {
+            activity.toggleChrome()
+            current.controller?.show()
+        }
+    })
+
+    init {
+        setBackgroundColor(Color.BLACK)
+        pages.forEach { addView(it) }
+        refresh()
+    }
+
+    /** Rebinds the pages after the source loaded more items or changed. */
+    fun refresh() {
+        if (source.items.isEmpty()) return
+        index = index.coerceIn(source.items.indices)
+        pages.forEachIndexed { i, page -> page.bind(source.items.getOrNull(index + i - 1), i == 1) }
+        place()
+        if (index >= source.items.size - 5) activity.loadMore(source)
+    }
+
+    fun stop() = pages.forEach { it.stop() }
+
+    private fun place() = pages.forEachIndexed { i, page -> page.translationX = (i - 1) * width + offset }
+
+    private fun settle(direction: Int) {
+        dragging = false
+        val dir = if (index + direction in source.items.indices) direction else 0
+        settling = ValueAnimator.ofFloat(offset, -dir * width.toFloat()).apply {
+            duration = 200
+            addUpdateListener {
+                offset = it.animatedValue as Float
+                place()
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    settling = null
+                    offset = 0f
+                    index += dir
+                    if (dir > 0) pages.add(pages.removeAt(0)) else if (dir < 0) pages.add(0, pages.removeAt(2))
+                    pages.forEach { it.fit() }
+                    refresh()
+                }
+            })
+            start()
+        }
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) = place()
+
+    override fun onInterceptTouchEvent(ev: MotionEvent) = true
+
+    override fun onTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN) settling?.end()
+        scaler.onTouchEvent(ev)
+        gestures.onTouchEvent(ev)
+        if (dragging && (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL)) {
+            settle(if (offset < -width / 4f) 1 else if (offset > width / 4f) -1 else 0)
+        }
+        return true
+    }
+
+    private inner class Page : FrameLayout(activity) {
+        private val image = ImageView(activity).apply { scaleType = ImageView.ScaleType.MATRIX }
+        private val transform = Matrix()
+        private var base = 1f
+        private var media: Media? = null
+        private var signal: CancellationSignal? = null
+        private var video: VideoView? = null
+        var controller: MediaController? = null
+
+        init {
+            addView(image, LayoutParams(-1, -1))
+        }
+
+        val zoomed get() = scale() > base * 1.01f
+
+        private fun scale() = FloatArray(9).also(transform::getValues)[Matrix.MSCALE_X]
+
+        fun bind(item: Media?, active: Boolean) {
+            if (item?.uri != media?.uri) {
+                stop()
+                signal?.cancel()
+                media = item
+                image.setImageDrawable(item?.let { activity.thumbs.get(it.id) }?.let { BitmapDrawable(resources, it) })
+                fit()
+                if (item != null) load(item)
+            }
+            media = item
+            if (active && item?.video == true) play() else stop()
+        }
+
+        private fun load(item: Media) {
+            val s = CancellationSignal().also { signal = it }
+            val metrics = resources.displayMetrics
+            val limit = min(max(metrics.widthPixels, metrics.heightPixels) * 2, 4096)
+            activity.io.execute {
+                if (s.isCanceled) return@execute
+                val drawable: Drawable = try {
+                    if (item.video) {
+                        BitmapDrawable(resources, activity.contentResolver.loadThumbnail(item.uri, Size(limit, limit), s))
+                    } else {
+                        ImageDecoder.decodeDrawable(ImageDecoder.createSource(activity.contentResolver, item.uri)) { decoder, info, _ ->
+                            val k = min(1f, limit.toFloat() / max(info.size.width, info.size.height))
+                            decoder.setTargetSize((info.size.width * k).toInt(), (info.size.height * k).toInt())
+                        }
+                    }
+                } catch (_: Exception) {
+                    return@execute
+                }
+                post {
+                    if (s.isCanceled) return@post
+                    image.setImageDrawable(drawable)
+                    (drawable as? AnimatedImageDrawable)?.start()
+                    fit()
+                }
+            }
+        }
+
+        private fun play() {
+            if (video != null) return
+            val item = media ?: return
+            val controller = MediaController(activity).also { controller = it }
+            video = VideoView(activity).apply {
+                setMediaController(controller)
+                setVideoURI(item.uri)
+                start()
+            }
+            addView(video, LayoutParams(-2, -2, Gravity.CENTER))
+        }
+
+        fun stop() {
+            controller?.hide()
+            controller = null
+            video?.let {
+                it.stopPlayback()
+                removeView(it)
+            }
+            video = null
+        }
+
+        fun fit() {
+            val d = image.drawable
+            transform.reset()
+            if (d != null && width > 0 && d.intrinsicWidth > 0 && d.intrinsicHeight > 0) {
+                base = min(width / d.intrinsicWidth.toFloat(), height / d.intrinsicHeight.toFloat())
+                transform.setScale(base, base)
+                transform.postTranslate((width - d.intrinsicWidth * base) / 2, (height - d.intrinsicHeight * base) / 2)
+            }
+            image.imageMatrix = transform
+        }
+
+        fun zoom(factor: Float, x: Float, y: Float) {
+            if (image.drawable == null || video != null) return
+            val k = (scale() * factor).coerceIn(base, base * MAX_ZOOM) / scale()
+            transform.postScale(k, k, x, y)
+            clamp()
+        }
+
+        fun toggleZoom(x: Float, y: Float) = if (zoomed) fit() else zoom(2.5f, x, y)
+
+        fun pan(dx: Float, dy: Float) {
+            transform.postTranslate(-dx, -dy)
+            clamp()
+        }
+
+        /** Centres the image on an axis where it fits, and otherwise keeps its edges outside the screen. */
+        private fun clamp() {
+            val d = image.drawable ?: return
+            val r = RectF(0f, 0f, d.intrinsicWidth.toFloat(), d.intrinsicHeight.toFloat()).also(transform::mapRect)
+            fun shift(start: Float, end: Float, size: Int) = when {
+                end - start <= size -> (size - (end - start)) / 2 - start
+                start > 0 -> -start
+                end < size -> size - end
+                else -> 0f
+            }
+            transform.postTranslate(shift(r.left, r.right, width), shift(r.top, r.bottom, height))
+            image.imageMatrix = transform
+        }
+
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) = fit()
+    }
+}
