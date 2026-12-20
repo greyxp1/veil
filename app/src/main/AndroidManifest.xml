@@ -4,6 +4,7 @@
     <!-- Lets Veil move and trash any media through MediaStore without a confirmation for each change. -->
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
 
     <application
         android:enableOnBackInvokedCallback="true"

@@ -16,6 +16,10 @@ const val PREFS = "veil"
 const val KEY_HIDDEN = "hidden"
 const val KEY_PINNED = "pinned"
 
+// When hidden folders lock again, in wall clock milliseconds. Veil keeps it 5 minutes past its last time in the foreground.
+const val KEY_UNLOCK = "unlock"
+const val UNLOCK_MS = 5 * 60_000L
+
 const val KEY_SERVER = "server"
 const val KEY_API_KEY = "key"
 const val SEARCH_AUTHORITY = "io.github.greyxp1.veil.search"

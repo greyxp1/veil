@@ -2,6 +2,12 @@ package io.github.greyxp1.veil
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.KeyguardManager
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.IntentFilter
+import android.hardware.biometrics.BiometricManager
+import android.hardware.biometrics.BiometricPrompt
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ContentResolver
@@ -75,6 +81,7 @@ private const val UP = 8
 private const val DOWN = 9
 private const val SEARCH = 10
 private const val NEW_FOLDER = 11
+private const val LOCK = 12
 
 /** Media rows matching a selection, loaded a page at a time, or the rows for fixed [ids] in their order. */
 class Source(private val selection: String, private val args: Array<String>? = null, private val ids: List<Long>? = null) {
@@ -96,8 +103,20 @@ class Source(private val selection: String, private val args: Array<String>? = n
     }
 }
 
-/** A screen on the back stack. [parent] is where New folder creates folders, if the screen offers it. */
-private class Screen(val view: View, val title: CharSequence? = null, val parent: String? = null)
+/**
+ * A screen on the back stack. [parent] is where New folder creates folders, if the screen offers it, and [hidden]
+ * screens close when hidden folders lock.
+ */
+private class Screen(val view: View, val title: CharSequence? = null, val parent: String? = null, val hidden: Boolean = false)
+
+/** Hidden folders stay unlocked while Veil is in the foreground and [until] afterwards, or until the screen turns off. */
+private object Lock {
+    var until = 0L
+    var foreground = false
+    var watching = false
+    val activities = HashSet<MainActivity>()
+    val open get() = until > 0 && (foreground || System.currentTimeMillis() < until)
+}
 
 class MainActivity : Activity() {
     val io = Executors.newCachedThreadPool()
@@ -148,6 +167,19 @@ class MainActivity : Activity() {
         prefs = module ?: settings()
         hidden += parsePaths(prefs.getString(KEY_HIDDEN, null))
         pinned += parsePaths(prefs.getString(KEY_PINNED, null))
+        Lock.activities += this
+        if (!Lock.watching) {
+            Lock.watching = true
+            applicationContext.registerReceiver(object : BroadcastReceiver() {
+                override fun onReceive(context: Context, intent: Intent) {
+                    Lock.until = 0
+                    context.settings().edit().putLong(KEY_UNLOCK, 0).apply()
+                    Lock.activities.toList().forEach { it.lock() }
+                }
+            }, IntentFilter(Intent.ACTION_SCREEN_OFF), RECEIVER_NOT_EXPORTED)
+        }
+        // A new process starts locked, so the picker locks with it.
+        saveUnlock()
 
         holder = FrameLayout(this)
         scrim = View(this).apply { setBackgroundColor(Color.BLACK) }
@@ -173,6 +205,9 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        if (!Lock.open) lock()
+        Lock.foreground = true
+        extendUnlock()
         if (viewing || stack.isNotEmpty()) return
         if (Environment.isExternalStorageManager()) {
             start()
@@ -197,8 +232,15 @@ class MainActivity : Activity() {
         reindex()
     }
 
+    override fun onPause() {
+        super.onPause()
+        Lock.foreground = false
+        extendUnlock()
+    }
+
     override fun onDestroy() {
         super.onDestroy()
+        Lock.activities -= this
         (stack.lastOrNull()?.view as? Viewer)?.stop()
         io.shutdown()
         thumbIo.shutdownNow()
@@ -220,8 +262,77 @@ class MainActivity : Activity() {
                 source!!.items += items
             }
             source.more = false
-            runOnUiThread { push(Screen(Viewer(this, source, 0))) }
+            val secret = items.any { isHidden(it.path) }
+            runOnUiThread {
+                val view = { push(Screen(Viewer(this, source, 0), hidden = secret)) }
+                if (secret) requireUnlock(::finish, view) else view()
+            }
         }
+    }
+
+    // Lock
+
+    private fun saveUnlock() {
+        if (prefs.getLong(KEY_UNLOCK, 0) != Lock.until) prefs.edit().putLong(KEY_UNLOCK, Lock.until).apply()
+    }
+
+    private fun extendUnlock() {
+        if (Lock.until == 0L) return
+        Lock.until = System.currentTimeMillis() + UNLOCK_MS
+        saveUnlock()
+    }
+
+    private fun unlock() {
+        Lock.until = System.currentTimeMillis() + UNLOCK_MS
+        saveUnlock()
+        refreshMenu()
+    }
+
+    /** Locks hidden folders and closes any screen showing them. */
+    fun lock() {
+        Lock.until = 0
+        saveUnlock()
+        val first = stack.indexOfFirst { it.hidden }
+        if (first >= 0) {
+            while (stack.size > first) {
+                val screen = stack.removeAt(stack.size - 1)
+                (screen.view as? Viewer)?.stop()
+                if (screen.view === all) all = null
+            }
+            if (stack.isEmpty()) return finish()
+            show()
+        }
+        changed()
+        refreshMenu()
+    }
+
+    private fun requireUnlock(cancel: () -> Unit = {}, action: () -> Unit) {
+        if (Lock.open) return action()
+        if (!getSystemService(KeyguardManager::class.java).isDeviceSecure) {
+            unlock()
+            return action()
+        }
+        BiometricPrompt.Builder(this)
+            .setTitle("Unlock hidden folders")
+            .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.DEVICE_CREDENTIAL)
+            .build()
+            .authenticate(CancellationSignal(), mainExecutor, object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    unlock()
+                    action()
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    if (errorCode != BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED && errorCode != BiometricPrompt.BIOMETRIC_ERROR_CANCELED) {
+                        toast(errString.toString())
+                    }
+                    cancel()
+                }
+            })
+    }
+
+    private fun refreshMenu() {
+        if (stack.lastOrNull()?.view !== search) invalidateOptionsMenu()
     }
 
     // Folders
@@ -255,7 +366,7 @@ class MainActivity : Activity() {
     )
 
     private fun matches(text: String) = if (text.isEmpty()) emptyList() else folders.values
-        .filter { it.name.contains(text, ignoreCase = true) }
+        .filter { it.name.contains(text, ignoreCase = true) && (Lock.open || !isHidden(it.path)) }
         .sortedWith(
             compareByDescending<Folder> { isPinned(it.path) }
                 .thenByDescending { it.name.startsWith(text, ignoreCase = true) }
@@ -271,14 +382,13 @@ class MainActivity : Activity() {
     private fun open(folder: Folder) {
         when {
             folder === allEntry -> push(Screen(Grid({ emptyList() }, visibleSource()).also { all = it }, "All"))
-            folder === hiddenEntry -> push(Screen(Grid({ hiddenFolders() }, null), "Hidden"))
-            else -> push(
-                Screen(
-                    Grid({ children(folder) }, Source("$MEDIA AND relative_path LIKE ? ESCAPE '\\'", arrayOf(escapeLike(folder.path)))),
-                    folder.name,
-                    folder.path,
-                ),
-            )
+            folder === hiddenEntry -> requireUnlock { push(Screen(Grid({ hiddenFolders() }, null), "Hidden", hidden = true)) }
+            else -> {
+                val secret = isHidden(folder.path)
+                val grid = { Grid({ children(folder) }, Source("$MEDIA AND relative_path LIKE ? ESCAPE '\\'", arrayOf(escapeLike(folder.path)))) }
+                val view = { push(Screen(grid(), folder.name, folder.path, secret)) }
+                if (secret) requireUnlock(action = view) else view()
+            }
         }
     }
 
@@ -421,18 +531,26 @@ class MainActivity : Activity() {
     }
 
     private fun chooseFolder(items: List<Media>) {
-        val pins = pinned.mapNotNull { folders[it.lowercase()] }
-        val list = pins + (folders.values - pins.toSet()).sortedBy { it.path.lowercase() }
+        // While locked, hidden folders wait behind a Hidden entry that unlocks them.
+        val locked = !Lock.open && hidden.isNotEmpty()
+        val shown = folders.values.filter { !locked || !isHidden(it.path) }
+        val pins = pinned.mapNotNull { folders[it.lowercase()] }.filter { it in shown }
+        val list = pins + (shown - pins.toSet()).sortedBy { it.path.lowercase() }
+        val labels = listOf("New folder") + list.map { it.path.trimEnd('/') } + listOfNotNull("Hidden".takeIf { locked })
         AlertDialog.Builder(this)
             .setTitle("Move to folder")
-            .setItems((listOf("New folder") + list.map { it.path.trimEnd('/') }).toTypedArray()) { _, which ->
-                if (which == 0) newFolder(items) else move(items, list[which - 1].path)
+            .setItems(labels.toTypedArray()) { _, which ->
+                when {
+                    which == 0 -> newFolder(items)
+                    which <= list.size -> move(items, list[which - 1].path)
+                    else -> requireUnlock { chooseFolder(items) }
+                }
             }
             .show()
     }
 
     private fun newFolder(items: List<Media>) {
-        val parents = listOf("") + folders.values.map { it.path }.sortedBy { it.lowercase() }
+        val parents = listOf("") + folders.values.map { it.path }.filter { Lock.open || !isHidden(it) }.sortedBy { it.lowercase() }
         val parent = Spinner(this).apply {
             adapter = ArrayAdapter(context, android.R.layout.simple_spinner_dropdown_item, parents.map { it.trimEnd('/').ifEmpty { "Storage" } })
         }
@@ -560,6 +678,7 @@ class MainActivity : Activity() {
         }
         window.insetsController?.show(WindowInsets.Type.systemBars())
         scrim.visibility = if (top.view is Viewer) View.GONE else View.VISIBLE
+        setRecentsScreenshotEnabled(stack.none { it.hidden })
         updateBack()
         pad()
         // Grids share one menu kind, since rebuilding the menu would drop an expanded search field.
@@ -659,6 +778,7 @@ class MainActivity : Activity() {
                         }
                     })
                 }
+                if (Lock.open) menu.add(0, LOCK, 0, "Lock").setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM)
                 if (top.parent != null) menu.add(0, NEW_FOLDER, 0, "New folder")
                 menu.add(0, SETTINGS, 0, "Settings")
                 if (view === search) field.post(::syncSearch)
@@ -672,6 +792,7 @@ class MainActivity : Activity() {
             android.R.id.home -> pop()
             SETTINGS -> push(Screen(settingsView(), "Settings"))
             NEW_FOLDER -> stack.last().parent?.let(::createFolder)
+            LOCK -> lock()
             SHARE, EDIT, MOVE, DELETE -> act(item.itemId, listOfNotNull((stack.last().view as? Viewer)?.media))
             else -> return false
         }
@@ -845,7 +966,7 @@ class MainActivity : Activity() {
                         update()
                     }
                     item is Folder -> open(item)
-                    item is Media -> push(Screen(Viewer(this@MainActivity, this.source!!, position - tiles.size)))
+                    item is Media -> push(Screen(Viewer(this@MainActivity, this.source!!, position - tiles.size), hidden = stack.last().hidden))
                 }
             }
             setOnItemLongClickListener { _, _, position, _ ->

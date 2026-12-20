@@ -1,6 +1,11 @@
 package io.github.greyxp1.veil
 
 import android.app.AndroidAppHelper
+import android.app.Application
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.database.Cursor
 import android.database.MatrixCursor
 import android.database.MergeCursor
@@ -52,7 +57,12 @@ private class State(
     val hidden: List<String>,
     val pinned: List<Folder>,
 ) {
-    val hiddenIds by lazy { rows.filter { row -> hidden.any { row.path.isUnder(it) } }.mapTo(HashSet()) { it.id } }
+    fun isHidden(path: String) = hidden.any { path.isUnder(it) }
+
+    val hiddenIds by lazy { rows.filter { isHidden(it.path) }.mapTo(HashSet()) { it.id } }
+
+    /** Device folder ids of hidden folders, which the picker lists only while Veil is unlocked. */
+    val hiddenSets by lazy { folders.values.filter { it.bucket != null && isHidden(it.path) }.mapTo(HashSet()) { "$DEVICE_FOLDERS:${it.bucket}" } }
 
     /** WHERE clause per table name, built once per state. */
     val hideClauses = HashMap<String, String?>()
@@ -78,6 +88,21 @@ private object Store {
     private var rowsAt = 0L
     private var refreshing = false
     private var state: State? = null
+    private var screenOff = 0L
+
+    /** Remembers screen-offs, which lock hidden folders even when Veil's process isn't running to lock them. */
+    fun watch(app: Application) {
+        app.registerReceiver(object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) = synchronized(this@Store) { screenOff = System.currentTimeMillis() }
+        }, IntentFilter(Intent.ACTION_SCREEN_OFF), Context.RECEIVER_NOT_EXPORTED)
+    }
+
+    /** Hidden folders are locked unless Veil's unlock is unexpired and was written after the last screen-off. */
+    @Synchronized
+    fun locked(): Boolean {
+        val until = prefs.getLong(KEY_UNLOCK, 0)
+        return until <= System.currentTimeMillis() || until - UNLOCK_MS <= screenOff
+    }
 
     /** Returns current folders and settings, rescanning MediaStore in the background once they get stale. */
     @Synchronized
@@ -133,6 +158,11 @@ class Hook : IXposedHookLoadPackage {
         guard("hiding hook") { hookHiding(cl) }
         guard("pin hooks") { hookPins(cl) }
         guard("search hooks") { hookSearch(cl) }
+        guard("screen watch") {
+            XposedHelpers.findAndHookMethod(Application::class.java, "onCreate", object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) = guard("screen watch") { Store.watch(param.thisObject as Application) }
+            })
+        }
     }
 
     /** Drops hidden folders from the grid by appending a local_id filter to its picker.db queries. */
@@ -164,9 +194,12 @@ class Hook : IXposedHookLoadPackage {
                 override fun afterHookedMethod(param: MethodHookParam) = guard("pinning") {
                     if (param.args[0] != DEVICE_FOLDERS || param.args[3] != null) return@guard
                     val original = param.result as? Cursor ?: return@guard
-                    val pinned = Store.get().pinned
-                    if (pinned.isEmpty()) return@guard
-                    param.result = withPinned(original, pinned)
+                    val state = Store.get()
+                    val locked = Store.locked()
+                    val pinned = state.pinned.filter { !locked || !state.isHidden(it.path) }
+                    val drop = if (locked) state.hiddenSets else emptySet()
+                    if (pinned.isEmpty() && drop.isEmpty()) return@guard
+                    param.result = withPinned(original, pinned, drop)
                 }
             },
         )
@@ -188,7 +221,7 @@ class Hook : IXposedHookLoadPackage {
         )
     }
 
-    private fun withPinned(original: Cursor, pinned: List<Folder>): Cursor {
+    private fun withPinned(original: Cursor, pinned: List<Folder>, drop: Set<String>): Cursor {
         val columns = original.columnNames
         val top = MatrixCursor(columns)
         for (folder in pinned) {
@@ -203,8 +236,8 @@ class Hook : IXposedHookLoadPackage {
                 }
             })
         }
-        // Pinned folders replace their regular entry, keeping the original paging extras.
-        val skip = pinned.mapNotNull { f -> f.bucket?.let { "$DEVICE_FOLDERS:$it" } }.toSet()
+        // Pinned folders replace their regular entry, and locked hidden folders lose theirs, keeping the original paging extras.
+        val skip = pinned.mapNotNull { f -> f.bucket?.let { "$DEVICE_FOLDERS:$it" } }.toSet() + drop
         val rest = MatrixCursor(columns)
         val idIndex = original.getColumnIndex("id")
         original.use {
@@ -252,7 +285,9 @@ class Hook : IXposedHookLoadPackage {
                 override fun beforeHookedMethod(param: MethodHookParam) = guard("folder search") {
                     if (!provider.isInstance(param.thisObject)) return@guard
                     val path = (param.args[0] as? String)?.takeIf { it.startsWith(SET_PREFIX) }?.removePrefix(SET_PREFIX) ?: return@guard
-                    param.result = searchResults(Store.get().rows.filter { it.path.isUnder(path) }.map { it.id })
+                    val state = Store.get()
+                    val ids = if (Store.locked() && state.isHidden(path)) emptyList() else state.rows.filter { it.path.isUnder(path) }.map { it.id }
+                    param.result = searchResults(ids)
                 }
             },
         )
@@ -295,11 +330,12 @@ class Hook : IXposedHookLoadPackage {
     private fun suggestions(prefix: String?): Cursor {
         val state = Store.get()
         val query = prefix.orEmpty().trim()
+        val locked = Store.locked()
         val matches = if (query.isEmpty()) {
-            state.pinned
+            state.pinned.filter { !locked || !state.isHidden(it.path) }
         } else {
             state.folders.values
-                .filter { it.name.contains(query, ignoreCase = true) }
+                .filter { it.name.contains(query, ignoreCase = true) && (!locked || !state.isHidden(it.path)) }
                 .sortedWith(
                     compareByDescending<Folder> { it in state.pinned }
                         .thenByDescending { it.name.startsWith(query, ignoreCase = true) }

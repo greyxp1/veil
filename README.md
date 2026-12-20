@@ -17,6 +17,8 @@ Veil opens on its folders. All shows everything outside hidden folders, newest f
 
 Long press a tile to select it, and keep dragging to select a range. Selected photos can be shared, moved to another folder or deleted. A single selected folder can be hidden, pinned or moved in the pin order, and selected folders can be deleted, which moves everything in them to the trash and removes the folders once nothing else is left in them. Deleted items stay restorable from Android's trash for 30 days. The viewer has the same actions for its photo and hands Edit to the system editor. Veil can also open images and videos from other apps.
 
+Opening hidden folders, or moving photos into one, asks for a fingerprint or the screen lock. They stay unlocked until five minutes after Veil was last open, until the screen turns off, or until you choose Lock. While they're locked, their names stay out of Veil's search and folder choices, and the picker leaves them out of its device folders and folder search.
+
 The picker applies hide and pin changes the next time it loads.
 
 ## Immich search
