@@ -11,6 +11,7 @@ import android.graphics.ImageDecoder
 import android.graphics.drawable.AnimatedImageDrawable
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
+import android.graphics.drawable.GradientDrawable
 import android.media.MediaPlayer
 import android.os.CancellationSignal
 import android.util.Size
@@ -18,9 +19,13 @@ import android.view.GestureDetector
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
+import android.view.View
 import android.widget.FrameLayout
 import android.widget.ImageView
+import android.widget.LinearLayout
 import android.widget.MediaController
+import android.widget.ScrollView
+import android.widget.TextView
 import android.widget.VideoView
 import kotlin.math.abs
 import kotlin.math.max
@@ -30,15 +35,55 @@ private const val MAX_ZOOM = 8f
 
 /** Full screen pager over a [Source] with pinch zoom for images and playback for videos. */
 class Viewer(private val activity: MainActivity, val source: Source, private var index: Int) : FrameLayout(activity) {
+    private val stage = FrameLayout(activity)
     private val pages = MutableList(3) { Page() }
     private var offset = 0f
     private var dragging = false
     private var verticalDrag = false
-    private var verticalOffset = 0f
+    private var panelOffset = 0f
+    private var panelAnim: ValueAnimator? = null
+    private var loadedInfoId: Long? = null
+    private var downY = 0f
+    private var downInPanel = false
+    private var panelDragging = false
     private var pinched = false
     private var settling: ValueAnimator? = null
     private val current get() = pages[1]
     val media get() = source.items.getOrNull(index)
+
+    private val dp get() = resources.displayMetrics.density
+    private val panelHeight get() = (height * 0.54f).coerceAtLeast(1f)
+    private val infoOpen get() = panelOffset > 0.5f
+
+    private val infoContent = LinearLayout(activity).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding((22 * dp).toInt(), (4 * dp).toInt(), (22 * dp).toInt(), (24 * dp).toInt())
+    }
+    private val infoScroll = ScrollView(activity).apply {
+        isVerticalScrollBarEnabled = false
+        addView(infoContent)
+    }
+    private val infoPanel = LinearLayout(activity).apply {
+        orientation = LinearLayout.VERTICAL
+        background = GradientDrawable().apply {
+            setColor(0xFF141414.toInt())
+            val r = 20f * dp
+            cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
+        }
+        val handle = View(activity).apply {
+            background = GradientDrawable().apply {
+                setColor(0x55FFFFFF)
+                cornerRadius = 2f * dp
+            }
+        }
+        addView(handle, LinearLayout.LayoutParams((36 * dp).toInt(), (4 * dp).toInt()).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+            topMargin = (10 * dp).toInt()
+            bottomMargin = (8 * dp).toInt()
+        })
+        addView(infoScroll, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
+        visibility = GONE
+    }
 
     private val scaler = ScaleGestureDetector(activity, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
         override fun onScaleBegin(d: ScaleGestureDetector): Boolean {
@@ -58,11 +103,15 @@ class Viewer(private val activity: MainActivity, val source: Source, private var
                 if (current.zoomed) current.pan(dx, dy)
             } else {
                 if (!dragging && !verticalDrag) {
-                    if (abs(dy) > abs(dx)) verticalDrag = true else dragging = true
+                    if (abs(dy) > abs(dx) || infoOpen) {
+                        verticalDrag = true
+                        ensureInfoLoaded()
+                    } else {
+                        dragging = true
+                    }
                 }
                 if (verticalDrag) {
-                    verticalOffset = min(0f, verticalOffset - dy)
-                    current.translationY = verticalOffset * 0.25f
+                    setPanelOffset((panelOffset + dy).coerceIn(0f, panelHeight))
                 } else {
                     offset -= dx
                     place()
@@ -75,17 +124,90 @@ class Viewer(private val activity: MainActivity, val source: Source, private var
             if (pinched || current.zoomed) return true
             if (dragging && abs(vx) > abs(vy)) {
                 settle(if (vx < 0) 1 else -1)
-            } else if (verticalDrag && abs(vy) > abs(vx) && vy < -600f) {
-                finishVertical(openInfo = true)
+            } else if (verticalDrag && abs(vy) > abs(vx)) {
+                if (vy < -500f) animatePanel(true) else if (vy > 500f) animatePanel(false)
             }
             return true
         }
 
         override fun onSingleTapUp(e: MotionEvent) = true.also {
-            activity.toggleChrome()
-            current.controller?.show()
+            if (infoOpen) {
+                animatePanel(false)
+            } else {
+                activity.toggleChrome()
+                current.controller?.show()
+            }
         }
     })
+
+    private fun ensureInfoLoaded() {
+        val item = media ?: return
+        if (loadedInfoId == item.id) return
+        loadedInfoId = item.id
+        infoContent.removeAllViews()
+        infoScroll.scrollTo(0, 0)
+        activity.loadInfo(item) { entries ->
+            if (media?.id != item.id) return@loadInfo
+            infoContent.removeAllViews()
+            infoContent.setPadding(
+                (22 * dp).toInt(), (4 * dp).toInt(),
+                (22 * dp).toInt(), activity.bottomInset + (24 * dp).toInt(),
+            )
+            for ((k, v) in entries) {
+                infoContent.addView(TextView(activity).apply {
+                    text = k
+                    textSize = 12f
+                    setTextColor(0x99FFFFFF.toInt())
+                    setPadding(0, (10 * dp).toInt(), 0, (2 * dp).toInt())
+                })
+                infoContent.addView(TextView(activity).apply {
+                    text = v
+                    textSize = 15f
+                    setTextColor(Color.WHITE)
+                    setTextIsSelectable(true)
+                })
+            }
+        }
+    }
+
+    private fun setPanelOffset(value: Float) {
+        panelOffset = value.coerceIn(0f, panelHeight)
+        val fraction = (panelOffset / panelHeight).coerceIn(0f, 1f)
+        stage.translationY = -panelOffset * 0.5f
+        val scale = 1f - 0.08f * fraction
+        stage.scaleX = scale
+        stage.scaleY = scale
+        if (panelOffset > 0.5f) {
+            if (infoPanel.visibility != VISIBLE) infoPanel.visibility = VISIBLE
+            infoPanel.translationY = height - panelOffset
+        } else {
+            infoPanel.visibility = GONE
+            infoPanel.translationY = height.toFloat()
+        }
+    }
+
+    private fun animatePanel(open: Boolean) {
+        verticalDrag = false
+        panelDragging = false
+        if (open) ensureInfoLoaded()
+        panelAnim?.cancel()
+        val target = if (open) panelHeight else 0f
+        panelAnim = ValueAnimator.ofFloat(panelOffset, target).apply {
+            duration = 200
+            interpolator = DecelerateInterpolator()
+            addUpdateListener { setPanelOffset(it.animatedValue as Float) }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) { panelAnim = null }
+            })
+            start()
+        }
+    }
+
+    fun dismissInfo(): Boolean {
+        if (!infoOpen) return false
+        animatePanel(false)
+        return true
+    }
 
     private fun cancelDrag() {
         if (dragging) {
@@ -94,28 +216,15 @@ class Viewer(private val activity: MainActivity, val source: Source, private var
             place()
         }
         if (verticalDrag) {
-            verticalDrag = false
-            verticalOffset = 0f
-            current.translationY = 0f
+            animatePanel(panelOffset > panelHeight * 0.35f)
         }
-    }
-
-    private fun finishVertical(openInfo: Boolean) {
-        val threshold = 60f * resources.displayMetrics.density
-        val shouldOpen = openInfo || verticalOffset < -threshold
-        verticalDrag = false
-        verticalOffset = 0f
-        current.animate()
-            .translationY(0f)
-            .setDuration(150)
-            .setInterpolator(DecelerateInterpolator())
-            .start()
-        if (shouldOpen) media?.let(activity::showInfo)
     }
 
     init {
         setBackgroundColor(Color.BLACK)
-        pages.forEach { addView(it) }
+        addView(stage, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        pages.forEach { stage.addView(it, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)) }
+        addView(infoPanel, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         refresh()
     }
 
@@ -132,6 +241,7 @@ class Viewer(private val activity: MainActivity, val source: Source, private var
         val newItem = source.items[index]
         val replaced = prevId != null && prevId != newItem.id && settling == null && !dragging
         pages.forEachIndexed { i, page -> page.bind(source.items.getOrNull(index + i - 1), i == 1) }
+        if (infoOpen) ensureInfoLoaded()
         activity.invalidateOptionsMenu()
         place()
         if (replaced && width > 0) {
@@ -195,13 +305,61 @@ class Viewer(private val activity: MainActivity, val source: Source, private var
         }
     }
 
-    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) = place()
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        place()
+        infoPanel.layoutParams = (infoPanel.layoutParams as LayoutParams).apply { height = panelHeight.toInt() }
+        setPanelOffset(if (infoOpen) panelHeight else 0f)
+    }
 
-    override fun onInterceptTouchEvent(ev: MotionEvent) = true
+    override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+        if (infoOpen && ev.y >= height - panelOffset) {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downInPanel = true
+                    panelDragging = false
+                    downY = ev.y
+                    return false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dy = ev.y - downY
+                    if (dy > 12 * dp && infoScroll.scrollY == 0) {
+                        panelDragging = true
+                        downY = ev.y
+                        panelAnim?.cancel()
+                        return true
+                    }
+                    return false
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    downInPanel = false
+                    panelDragging = false
+                    return false
+                }
+            }
+            return false
+        }
+        downInPanel = false
+        panelDragging = false
+        return true
+    }
 
     override fun onTouchEvent(ev: MotionEvent): Boolean {
+        if (panelDragging) {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_MOVE -> {
+                    val dy = downY - ev.y
+                    downY = ev.y
+                    setPanelOffset((panelOffset + dy).coerceIn(0f, panelHeight))
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    animatePanel(panelOffset > panelHeight * 0.65f)
+                }
+            }
+            return true
+        }
         if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
             settling?.end()
+            panelAnim?.cancel()
             pinched = false
         }
         if (ev.pointerCount > 1) {
@@ -213,8 +371,8 @@ class Viewer(private val activity: MainActivity, val source: Source, private var
         if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) {
             if (dragging && !pinched) {
                 settle(if (offset < -width / 4f) 1 else if (offset > width / 4f) -1 else 0)
-            } else if (verticalDrag && !pinched && ev.actionMasked == MotionEvent.ACTION_UP) {
-                finishVertical(openInfo = false)
+            } else if (verticalDrag && !pinched) {
+                animatePanel(panelOffset > panelHeight * 0.25f)
             } else {
                 cancelDrag()
             }

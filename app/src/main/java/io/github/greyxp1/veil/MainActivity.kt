@@ -216,6 +216,7 @@ class MainActivity : Activity() {
     private lateinit var holder: FrameLayout
     private lateinit var scrim: View
     private var bars = Insets.NONE
+    val bottomInset get() = bars.bottom
     private var thumbSize = 0
     private val backCallback = OnBackInvokedCallback { back() }
     private var backRegistered = false
@@ -710,7 +711,7 @@ class MainActivity : Activity() {
         toast("No app can edit this file")
     }
 
-    fun showInfo(media: Media) = runIo {
+    fun loadInfo(media: Media, onResult: (List<Pair<String, String>>) -> Unit) = runIo {
         var size = -1L
         var width = 0
         var height = 0
@@ -818,35 +819,7 @@ class MainActivity : Activity() {
 
         runOnUiThread {
             if (isDestroyed || isFinishing) return@runOnUiThread
-            val container = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(22), dp(12), dp(22), dp(8))
-            }
-            for ((k, v) in entries) {
-                container.addView(TextView(this).apply {
-                    text = k
-                    textSize = 12f
-                    setTextColor(0x99FFFFFF.toInt())
-                    setPadding(0, dp(8), 0, dp(2))
-                })
-                container.addView(TextView(this).apply {
-                    text = v
-                    textSize = 15f
-                    setTextColor(Color.WHITE)
-                    setTextIsSelectable(true)
-                })
-            }
-            val scroll = ScrollView(this).apply { addView(container) }
-            AlertDialog.Builder(this)
-                .setTitle("Details")
-                .setView(scroll)
-                .create().apply {
-                    window?.apply {
-                        setGravity(Gravity.BOTTOM)
-                        setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-                    }
-                    show()
-                }
+            onResult(entries)
         }
     }
 
@@ -1472,6 +1445,8 @@ class MainActivity : Activity() {
     }
 
     private fun back() {
+        val viewer = stack.lastOrNull()?.view as? Viewer
+        if (viewer?.dismissInfo() == true) return
         val grid = activeGrid()
         if (grid?.mode != null) grid.mode?.finish() else pop()
     }
