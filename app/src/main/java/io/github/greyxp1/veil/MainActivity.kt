@@ -109,6 +109,8 @@ private const val RESTORE = 20
 private const val EMPTY_TRASH = 21
 private const val PICK_DONE = 22
 private const val PICK_TOGGLE = 23
+private const val VIDEO_SAVE = 24
+private const val VIDEO_REPLACE = 25
 
 /** Media rows matching a selection, loaded a page at a time, or the rows for fixed [ids] in their order. */
 class Source(
@@ -362,6 +364,7 @@ class MainActivity : Activity() {
         }
         Lock.activities -= this
         (stack.lastOrNull()?.view as? Viewer)?.stop()
+        (stack.lastOrNull()?.view as? VideoEditor)?.stop()
         io.shutdown()
         thumbIo.shutdownNow()
     }
@@ -702,13 +705,93 @@ class MainActivity : Activity() {
         startActivity(Intent.createChooser(send, null))
     }
 
-    private fun edit(media: Media) = try {
-        startActivity(
-            Intent(Intent.ACTION_EDIT).setDataAndType(media.uri, media.mime)
-                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION),
-        )
-    } catch (_: ActivityNotFoundException) {
-        toast("No app can edit this file")
+    private fun edit(media: Media) {
+        if (media.video) {
+            (stack.lastOrNull()?.view as? Viewer)?.stop()
+            push(Screen(VideoEditor(this, media), title = "Edit video", hidden = stack.lastOrNull()?.hidden == true))
+            return
+        }
+        try {
+            startActivity(
+                Intent(Intent.ACTION_EDIT).setDataAndType(media.uri, media.mime)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION),
+            )
+        } catch (_: ActivityNotFoundException) {
+            toast("No app can edit this file")
+        }
+    }
+
+    private fun saveEditedVideo(editor: VideoEditor, replace: Boolean) {
+        val media = editor.media
+        val dir = if (media.path.isNotEmpty()) File(storage, media.path) else File(storage, "Movies/")
+        dir.mkdirs()
+        val origName = media.name.ifEmpty { "video.mp4" }
+        val base = origName.substringBeforeLast('.')
+        val target = if (replace && media.path.isNotEmpty() && media.name.isNotEmpty()) {
+            File(dir, origName)
+        } else {
+            var candidate = File(dir, "${base}_edited.mp4")
+            var n = 2
+            while (candidate.exists()) candidate = File(dir, "${base}_edited_${n++}.mp4")
+            candidate
+        }
+        val tmp = File(dir, ".veil_edit_${System.currentTimeMillis()}.mp4")
+        editor.stop()
+
+        val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            isIndeterminate = false
+            max = 100
+        }
+        val label = TextView(this).apply {
+            text = "Saving video…"
+            setPadding(0, 0, 0, dp(8))
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(18), dp(24), dp(18))
+            addView(label)
+            addView(bar)
+        }
+        val dlg = AlertDialog.Builder(this).setView(box).setCancelable(false).create().also { it.show() }
+
+        Ops.io.execute {
+            val err = runCatching {
+                editor.saveTo(tmp) { pct ->
+                    runOnUiThread {
+                        bar.progress = pct
+                        label.text = "Saving video… $pct%"
+                    }
+                }
+                if (replace && target.exists()) {
+                    if (!tmp.renameTo(target)) {
+                        tmp.copyTo(target, overwrite = true)
+                        tmp.delete()
+                    }
+                } else {
+                    if (!tmp.renameTo(target)) {
+                        tmp.copyTo(target, overwrite = true)
+                        tmp.delete()
+                    }
+                }
+                val latch = CountDownLatch(1)
+                MediaScannerConnection.scanFile(applicationContext, arrayOf(target.absolutePath), arrayOf("video/mp4")) { _, _ ->
+                    latch.countDown()
+                }
+                latch.await(5, TimeUnit.SECONDS)
+            }.exceptionOrNull()
+            if (err != null) tmp.delete()
+            runOnUiThread {
+                runCatching { dlg.dismiss() }
+                if (err != null) {
+                    Log.e("Veil", "Video save failed", err)
+                    toast("Couldn't save video")
+                } else {
+                    toast(if (replace) "Replaced video" else "Saved ${target.name}")
+                    if (stack.lastOrNull()?.view === editor) pop()
+                    reload()
+                }
+            }
+        }
     }
 
     fun loadInfo(media: Media, onResult: (List<Pair<String, String>>) -> Unit) = runIo {
@@ -1435,6 +1518,7 @@ class MainActivity : Activity() {
         hideKeyboard()
         val top = stack.removeLastOrNull() ?: return finish()
         (top.view as? Viewer)?.stop()
+        (top.view as? VideoEditor)?.stop()
         (top.view as? SearchScreen)?.cancel()
         if (top.view === all) all = null
         if (top.hidden && stack.none { it.hidden }) {
@@ -1662,6 +1746,10 @@ class MainActivity : Activity() {
                 }
                 menu.add(0, SETTINGS, 0, "Settings")
             }
+            is VideoEditor -> {
+                menu.add(0, VIDEO_SAVE, 0, "Save").setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
+                if (view.media.path.isNotEmpty()) menu.add(0, VIDEO_REPLACE, 0, "Replace original")
+            }
             is SearchScreen -> {
                 if (undoStack.isNotEmpty()) menu.add(0, UNDO, 0, "Undo").setIcon(R.drawable.ic_undo).setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM)
                 if (redoStack.isNotEmpty()) menu.add(0, REDO, 0, "Redo").setIcon(R.drawable.ic_redo).setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM)
@@ -1677,6 +1765,8 @@ class MainActivity : Activity() {
             android.R.id.home -> pop()
             SEARCH -> openSearch()
             PICK_TOGGLE -> (stack.lastOrNull()?.view as? Viewer)?.media?.let(::togglePick)
+            VIDEO_SAVE -> (stack.lastOrNull()?.view as? VideoEditor)?.let { saveEditedVideo(it, replace = false) }
+            VIDEO_REPLACE -> (stack.lastOrNull()?.view as? VideoEditor)?.let { saveEditedVideo(it, replace = true) }
             PICK_DONE -> {
                 val viewer = stack.lastOrNull()?.view as? Viewer
                 if (!pickMulti && viewer?.media != null) finishPick(listOf(viewer.media!!))
