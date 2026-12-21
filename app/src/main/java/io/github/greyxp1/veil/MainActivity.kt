@@ -20,6 +20,7 @@ import android.graphics.Color
 import android.graphics.Insets
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
+import android.media.ExifInterface
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Bundle
@@ -34,6 +35,7 @@ import android.text.InputType
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.TextWatcher
+import android.text.format.Formatter
 import android.text.style.ForegroundColorSpan
 import android.text.style.RelativeSizeSpan
 import android.util.Log
@@ -61,12 +63,16 @@ import android.widget.GridView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import java.io.File
+import java.text.DateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -646,6 +652,146 @@ class MainActivity : Activity() {
         )
     } catch (_: ActivityNotFoundException) {
         toast("No app can edit this file")
+    }
+
+    fun showInfo(media: Media) = runIo {
+        var size = -1L
+        var width = 0
+        var height = 0
+        var duration = 0L
+        var taken = media.date
+        var displayName = media.name
+        var mime = media.mime
+
+        runCatching {
+            contentResolver.query(
+                media.uri,
+                arrayOf("_display_name", "_size", "width", "height", "duration", "datetaken", "date_modified", "mime_type"),
+                null,
+                null,
+                null,
+            )?.use { c ->
+                if (c.moveToFirst()) {
+                    c.getString(0)?.takeIf { it.isNotEmpty() }?.let { displayName = it }
+                    if (!c.isNull(1)) size = c.getLong(1)
+                    if (!c.isNull(2)) width = c.getInt(2)
+                    if (!c.isNull(3)) height = c.getInt(3)
+                    if (!c.isNull(4)) duration = c.getLong(4)
+                    val dt = if (!c.isNull(5)) c.getLong(5) else if (!c.isNull(6)) c.getLong(6) * 1000L else 0L
+                    if (dt > 0) taken = dt
+                    c.getString(7)?.takeIf { it.isNotEmpty() }?.let { mime = it }
+                }
+            }
+        }
+
+        if (size < 0 && media.path.isNotEmpty() && displayName.isNotEmpty()) {
+            val f = File(storage, media.path + displayName)
+            if (f.exists()) size = f.length()
+        }
+
+        var camera: String? = null
+        var lens: String? = null
+        var location: String? = null
+        if (!media.video) {
+            runCatching {
+                contentResolver.openInputStream(media.uri)?.use { stream ->
+                    val exif = ExifInterface(stream)
+                    if (width <= 0 || height <= 0) {
+                        val ew = exif.getAttributeInt(ExifInterface.TAG_IMAGE_WIDTH, 0)
+                        val eh = exif.getAttributeInt(ExifInterface.TAG_IMAGE_LENGTH, 0)
+                        val orient = exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+                        val rotated = orient == ExifInterface.ORIENTATION_ROTATE_90 || orient == ExifInterface.ORIENTATION_ROTATE_270
+                        if (ew > 0 && eh > 0) {
+                            width = if (rotated) eh else ew
+                            height = if (rotated) ew else eh
+                        }
+                    }
+                    val make = exif.getAttribute(ExifInterface.TAG_MAKE)?.trim().orEmpty()
+                    val model = exif.getAttribute(ExifInterface.TAG_MODEL)?.trim().orEmpty()
+                    camera = when {
+                        model.isNotEmpty() && make.isNotEmpty() && model.startsWith(make, ignoreCase = true) -> model
+                        model.isNotEmpty() && make.isNotEmpty() -> "$make $model"
+                        model.isNotEmpty() -> model
+                        make.isNotEmpty() -> make
+                        else -> null
+                    }
+                    val parts = ArrayList<String>()
+                    exif.getAttribute(ExifInterface.TAG_F_NUMBER)?.toDoubleOrNull()?.let {
+                        parts += String.format(Locale.US, "f/%.1f", it)
+                    }
+                    exif.getAttribute(ExifInterface.TAG_EXPOSURE_TIME)?.toDoubleOrNull()?.takeIf { it > 0 }?.let { sec ->
+                        parts += if (sec < 1.0) "1/${(1.0 / sec).toInt()}s" else String.format(Locale.US, "%.1fs", sec)
+                    }
+                    exif.getAttribute(ExifInterface.TAG_ISO_SPEED_RATINGS)?.takeIf { it.isNotEmpty() }?.let {
+                        parts += "ISO $it"
+                    }
+                    exif.getAttributeDouble(ExifInterface.TAG_FOCAL_LENGTH, -1.0).takeIf { it > 0 }?.let {
+                        parts += String.format(Locale.US, "%.1fmm", it)
+                    }
+                    if (parts.isNotEmpty()) lens = parts.joinToString("  ")
+                    val latLong = FloatArray(2)
+                    @Suppress("DEPRECATION")
+                    if (exif.getLatLong(latLong)) {
+                        location = String.format(Locale.US, "%.5f, %.5f", latLong[0], latLong[1])
+                    }
+                }
+            }
+        }
+
+        val entries = ArrayList<Pair<String, String>>()
+        if (displayName.isNotEmpty()) entries += "Name" to displayName
+        if (media.path.isNotEmpty()) entries += "Path" to (media.path + displayName)
+        if (taken > 0) entries += "Date" to DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(taken))
+        if (width > 0 && height > 0) {
+            val mp = (width.toLong() * height.toLong()) / 1_000_000.0
+            val dim = if (!media.video && mp >= 0.1) String.format(Locale.US, "%d × %d (%.1f MP)", width, height, mp) else "$width × $height"
+            entries += "Dimensions" to dim
+        }
+        if (media.video && duration > 0) {
+            val totalSec = duration / 1000
+            val h = totalSec / 3600
+            val m = (totalSec % 3600) / 60
+            val s = totalSec % 60
+            entries += "Duration" to if (h > 0) String.format(Locale.US, "%d:%02d:%02d", h, m, s) else String.format(Locale.US, "%d:%02d", m, s)
+        }
+        if (size >= 0) entries += "Size" to Formatter.formatFileSize(this, size)
+        if (mime.isNotEmpty()) entries += "Type" to mime
+        camera?.let { entries += "Camera" to it }
+        lens?.let { entries += "Exposure" to it }
+        location?.let { entries += "Location" to it }
+
+        runOnUiThread {
+            if (isDestroyed || isFinishing) return@runOnUiThread
+            val container = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(22), dp(12), dp(22), dp(8))
+            }
+            for ((k, v) in entries) {
+                container.addView(TextView(this).apply {
+                    text = k
+                    textSize = 12f
+                    setTextColor(0x99FFFFFF.toInt())
+                    setPadding(0, dp(8), 0, dp(2))
+                })
+                container.addView(TextView(this).apply {
+                    text = v
+                    textSize = 15f
+                    setTextColor(Color.WHITE)
+                    setTextIsSelectable(true)
+                })
+            }
+            val scroll = ScrollView(this).apply { addView(container) }
+            AlertDialog.Builder(this)
+                .setTitle("Details")
+                .setView(scroll)
+                .create().apply {
+                    window?.apply {
+                        setGravity(Gravity.BOTTOM)
+                        setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                    }
+                    show()
+                }
+        }
     }
 
     private fun recordUndo(label: String, undo: () -> Unit, redo: () -> Unit) {

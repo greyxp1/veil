@@ -33,6 +33,8 @@ class Viewer(private val activity: MainActivity, val source: Source, private var
     private val pages = MutableList(3) { Page() }
     private var offset = 0f
     private var dragging = false
+    private var verticalDrag = false
+    private var verticalOffset = 0f
     private var pinched = false
     private var settling: ValueAnimator? = null
     private val current get() = pages[1]
@@ -41,11 +43,7 @@ class Viewer(private val activity: MainActivity, val source: Source, private var
     private val scaler = ScaleGestureDetector(activity, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
         override fun onScaleBegin(d: ScaleGestureDetector): Boolean {
             pinched = true
-            if (dragging) {
-                dragging = false
-                offset = 0f
-                place()
-            }
+            cancelDrag()
             return true
         }
 
@@ -59,15 +57,27 @@ class Viewer(private val activity: MainActivity, val source: Source, private var
             if (scaler.isInProgress || pinched || current.zoomed) {
                 if (current.zoomed) current.pan(dx, dy)
             } else {
-                dragging = true
-                offset -= dx
-                place()
+                if (!dragging && !verticalDrag) {
+                    if (abs(dy) > abs(dx)) verticalDrag = true else dragging = true
+                }
+                if (verticalDrag) {
+                    verticalOffset = min(0f, verticalOffset - dy)
+                    current.translationY = verticalOffset * 0.25f
+                } else {
+                    offset -= dx
+                    place()
+                }
             }
             return true
         }
 
         override fun onFling(e1: MotionEvent?, e2: MotionEvent, vx: Float, vy: Float): Boolean {
-            if (dragging && !pinched && abs(vx) > abs(vy)) settle(if (vx < 0) 1 else -1)
+            if (pinched || current.zoomed) return true
+            if (dragging && abs(vx) > abs(vy)) {
+                settle(if (vx < 0) 1 else -1)
+            } else if (verticalDrag && abs(vy) > abs(vx) && vy < -600f) {
+                finishVertical(openInfo = true)
+            }
             return true
         }
 
@@ -76,6 +86,32 @@ class Viewer(private val activity: MainActivity, val source: Source, private var
             current.controller?.show()
         }
     })
+
+    private fun cancelDrag() {
+        if (dragging) {
+            dragging = false
+            offset = 0f
+            place()
+        }
+        if (verticalDrag) {
+            verticalDrag = false
+            verticalOffset = 0f
+            current.translationY = 0f
+        }
+    }
+
+    private fun finishVertical(openInfo: Boolean) {
+        val threshold = 60f * resources.displayMetrics.density
+        val shouldOpen = openInfo || verticalOffset < -threshold
+        verticalDrag = false
+        verticalOffset = 0f
+        current.animate()
+            .translationY(0f)
+            .setDuration(150)
+            .setInterpolator(DecelerateInterpolator())
+            .start()
+        if (shouldOpen) media?.let(activity::showInfo)
+    }
 
     init {
         setBackgroundColor(Color.BLACK)
@@ -165,21 +201,17 @@ class Viewer(private val activity: MainActivity, val source: Source, private var
         }
         if (ev.pointerCount > 1) {
             pinched = true
-            if (dragging) {
-                dragging = false
-                offset = 0f
-                place()
-            }
+            cancelDrag()
         }
         scaler.onTouchEvent(ev)
         gestures.onTouchEvent(ev)
         if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) {
             if (dragging && !pinched) {
                 settle(if (offset < -width / 4f) 1 else if (offset > width / 4f) -1 else 0)
-            } else if (dragging) {
-                dragging = false
-                offset = 0f
-                place()
+            } else if (verticalDrag && !pinched && ev.actionMasked == MotionEvent.ACTION_UP) {
+                finishVertical(openInfo = false)
+            } else {
+                cancelDrag()
             }
             pinched = false
         }
