@@ -100,6 +100,10 @@ private object Store {
     /** Hidden folders are locked unless Veil's unlock is unexpired and was written after the last screen-off. */
     @Synchronized
     fun locked(): Boolean {
+        if (prefs.hasFileChanged()) {
+            prefs.reload()
+            state = null
+        }
         val until = prefs.getLong(KEY_UNLOCK, 0)
         return until <= System.currentTimeMillis() || until - UNLOCK_MS <= screenOff
     }
@@ -192,14 +196,17 @@ class Hook : IXposedHookLoadPackage {
             "com.android.providers.media.ConfigStore",
             object : XC_MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) = guard("pinning") {
-                    if (param.args[0] != DEVICE_FOLDERS || param.args[3] != null) return@guard
+                    if (param.args[0] != DEVICE_FOLDERS) return@guard
                     val original = param.result as? Cursor ?: return@guard
                     val state = Store.get()
                     val locked = Store.locked()
-                    val pinned = state.pinned.filter { !locked || !state.isHidden(it.path) }
-                    val drop = if (locked) state.hiddenSets else emptySet()
-                    if (pinned.isEmpty() && drop.isEmpty()) return@guard
-                    param.result = withPinned(original, pinned, drop)
+                    val firstPage = param.args[3] == null
+                    val visiblePinned = state.pinned.filter { !locked || !state.isHidden(it.path) }
+                    val prepend = if (firstPage) visiblePinned else emptyList()
+                    val drop = (if (locked) state.hiddenSets else emptySet()) +
+                        visiblePinned.mapNotNull { f -> f.bucket?.let { "$DEVICE_FOLDERS:$it" } }
+                    if (prepend.isEmpty() && drop.isEmpty()) return@guard
+                    param.result = withPinned(original, prepend, drop)
                 }
             },
         )
