@@ -128,6 +128,7 @@ class Viewer(private val activity: MainActivity, val source: Source, private var
         val newItem = source.items[index]
         val replaced = prevId != null && prevId != newItem.id && settling == null && !dragging
         pages.forEachIndexed { i, page -> page.bind(source.items.getOrNull(index + i - 1), i == 1) }
+        activity.invalidateOptionsMenu()
         place()
         if (replaced && width > 0) {
             val fromRight = index == prevIndex

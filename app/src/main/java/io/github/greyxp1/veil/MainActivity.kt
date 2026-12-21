@@ -106,6 +106,8 @@ private const val REDO = 18
 private const val TRASH = 19
 private const val RESTORE = 20
 private const val EMPTY_TRASH = 21
+private const val PICK_DONE = 22
+private const val PICK_TOGGLE = 23
 
 /** Media rows matching a selection, loaded a page at a time, or the rows for fixed [ids] in their order. */
 class Source(
@@ -190,6 +192,11 @@ class MainActivity : Activity() {
     private val stack = ArrayList<Screen>()
     private var all: Grid? = null
     private var viewing = false
+    private var picking = false
+    private var pickMulti = false
+    private var pickMax = Int.MAX_VALUE
+    private var pickMediaFilter = MEDIA
+    private val picked = LinkedHashMap<Long, Media>()
     private var asked = false
 
     private class UndoEntry(val label: String, val undo: () -> Unit, val redo: () -> Unit)
@@ -264,9 +271,30 @@ class MainActivity : Activity() {
         setContentView(root)
         window.insetsController?.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
 
-        if (intent.action == Intent.ACTION_VIEW) {
-            viewing = true
-            openExternal(intent)
+        when (intent.action) {
+            Intent.ACTION_VIEW -> {
+                viewing = true
+                openExternal(intent)
+            }
+            ACTION_VEIL_PICK, Intent.ACTION_GET_CONTENT, Intent.ACTION_PICK -> {
+                picking = true
+                val extraMax = intent.getIntExtra(EXTRA_PICK_MAX, -1)
+                pickMax = if (extraMax > 0) extraMax else Int.MAX_VALUE
+                pickMulti = intent.getBooleanExtra(EXTRA_PICK_MULTI, false) ||
+                    intent.getBooleanExtra(Intent.EXTRA_ALLOW_MULTIPLE, false) ||
+                    extraMax > 1
+                val types = buildList {
+                    intent.type?.let { add(it) }
+                    intent.getStringArrayExtra(Intent.EXTRA_MIME_TYPES)?.let { addAll(it) }
+                }
+                val wantImg = types.isEmpty() || types.any { it.startsWith("image/") || it == "*/*" }
+                val wantVid = types.isEmpty() || types.any { it.startsWith("video/") || it == "*/*" }
+                pickMediaFilter = when {
+                    wantImg && !wantVid -> "media_type = 1 AND relative_path IS NOT NULL"
+                    wantVid && !wantImg -> "media_type = 3 AND relative_path IS NOT NULL"
+                    else -> MEDIA
+                }
+            }
         }
     }
 
@@ -307,6 +335,10 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        if (picking && Lock.until != 0L) {
+            Lock.until = 0
+            saveUnlock()
+        }
         Lock.activities -= this
         (stack.lastOrNull()?.view as? Viewer)?.stop()
         io.shutdown()
@@ -452,7 +484,7 @@ class MainActivity : Activity() {
                 .thenByDescending { it.count },
         )
 
-    private fun visibleSelection() = MEDIA + hidden.joinToString("") { " AND relative_path NOT LIKE ? ESCAPE '\\'" }
+    private fun visibleSelection() = pickMediaFilter + hidden.joinToString("") { " AND relative_path NOT LIKE ? ESCAPE '\\'" }
 
     private fun visibleArgs() = hidden.map { escapeLike(it) + "%" }.toTypedArray()
 
@@ -463,12 +495,12 @@ class MainActivity : Activity() {
             folder === allEntry -> push(Screen(Grid({ emptyList() }, visibleSource()).also { all = it }, "All"))
             folder === hiddenEntry -> requireUnlock(force = true) {
                 val root = hiddenRoot()
-                val directSource = root?.let { Source("$MEDIA AND relative_path LIKE ? ESCAPE '\\'", arrayOf(escapeLike(it.path))) }
+                val directSource = root?.let { Source("$pickMediaFilter AND relative_path LIKE ? ESCAPE '\\'", arrayOf(escapeLike(it.path))) }
                 push(Screen(Grid({ hiddenFolders() }, directSource), "Hidden", parent = root?.path, hidden = true))
             }
             else -> {
                 val secret = isHidden(folder.path)
-                val grid = { Grid({ children(folder) }, Source("$MEDIA AND relative_path LIKE ? ESCAPE '\\'", arrayOf(escapeLike(folder.path)))) }
+                val grid = { Grid({ children(folder) }, Source("$pickMediaFilter AND relative_path LIKE ? ESCAPE '\\'", arrayOf(escapeLike(folder.path)))) }
                 val view = { push(Screen(grid(), folder.name, folder.path, folder, secret)) }
                 if (secret && stack.none { it.hidden }) requireUnlock(force = true, action = view) else view()
             }
@@ -558,7 +590,7 @@ class MainActivity : Activity() {
 
     /** Shows MediaStore's folders first, then adds empty ones once the slower walk over storage finishes. */
     private fun reindex() = runIo {
-        val loaded = runCatching { queryMedia(contentResolver) }.getOrNull() ?: return@runIo
+        val loaded = runCatching { queryMedia(contentResolver, pickMediaFilter) }.getOrNull() ?: return@runIo
         val index = buildFolders(loaded)
         val show = { found: MutableMap<String, Folder> ->
             runOnUiThread {
@@ -569,8 +601,10 @@ class MainActivity : Activity() {
             }
         }
         show(LinkedHashMap(index))
-        runCatching { index.addEmptyFolders(storage, loaded) }.onFailure { Log.w("Veil", "Listing folders failed", it) }
-        show(index)
+        if (!picking) {
+            runCatching { index.addEmptyFolders(storage, loaded) }.onFailure { Log.w("Veil", "Listing folders failed", it) }
+            show(index)
+        }
     }
 
     fun loadMore(source: Source) {
@@ -1469,9 +1503,8 @@ class MainActivity : Activity() {
                 top.view.translationY = 0f
             }
         }
+        updatePickTitle(top)
         actionBar!!.apply {
-            title = top.title
-            setDisplayShowTitleEnabled(top.title != null)
             setDisplayHomeAsUpEnabled(stack.size > 1)
             show()
         }
@@ -1482,6 +1515,61 @@ class MainActivity : Activity() {
         pad()
         invalidateOptionsMenu()
         (top.view as? SearchScreen)?.onShown()
+    }
+
+    private fun updatePickTitle(top: Screen = stack.last()) {
+        val bar = actionBar ?: return
+        val label = if (picking) {
+            when {
+                picked.isNotEmpty() -> "${picked.size} selected"
+                top.title != null -> top.title
+                pickMulti -> "Select items"
+                else -> "Select item"
+            }
+        } else {
+            top.title
+        }
+        bar.title = label
+        bar.setDisplayShowTitleEnabled(label != null)
+    }
+
+    private fun togglePick(item: Media) {
+        if (picked.remove(item.id) == null) {
+            if (picked.size >= pickMax) {
+                toast("Limit: $pickMax")
+                return
+            }
+            picked[item.id] = item
+        }
+        updatePickTitle()
+        invalidateOptionsMenu()
+        activeGrid()?.refresh()
+    }
+
+    private fun finishPick(chosen: List<Media>) {
+        if (chosen.isEmpty()) {
+            setResult(RESULT_CANCELED)
+            finish()
+            return
+        }
+        if (Lock.until != 0L) {
+            Lock.until = 0
+            saveUnlock()
+        }
+        val result = Intent().apply {
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            putExtra(EXTRA_PICKED_IDS, chosen.map { it.id }.toLongArray())
+            if (chosen.size == 1 && !pickMulti) {
+                data = chosen[0].uri
+            } else {
+                val clip = ClipData.newUri(contentResolver, "Selected media", chosen[0].uri)
+                for (i in 1 until chosen.size) clip.addItem(ClipData.Item(chosen[i].uri))
+                clipData = clip
+                if (chosen.size == 1) data = chosen[0].uri
+            }
+        }
+        setResult(RESULT_OK, result)
+        finish()
     }
 
     private fun pad() {
@@ -1514,6 +1602,40 @@ class MainActivity : Activity() {
 
     override fun onCreateOptionsMenu(menu: Menu): Boolean {
         val top = stack.lastOrNull() ?: return true
+        if (picking) {
+            when (val view = top.view) {
+                is Viewer -> {
+                    val m = view.media
+                    if (m != null) {
+                        if (pickMulti) {
+                            menu.add(0, PICK_TOGGLE, 0, if (m.id in picked) "Remove" else "Add")
+                                .setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
+                            if (picked.isNotEmpty()) {
+                                menu.add(0, PICK_DONE, 0, "Done (${picked.size})")
+                                    .setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
+                            }
+                        } else {
+                            menu.add(0, PICK_DONE, 0, "Select")
+                                .setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
+                        }
+                    }
+                }
+                is Grid -> {
+                    menu.add(0, SEARCH, 0, "Search").setIcon(R.drawable.ic_search).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
+                    if (pickMulti && picked.isNotEmpty()) {
+                        menu.add(0, PICK_DONE, 0, "Done (${picked.size})")
+                            .setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
+                    }
+                }
+                is SearchScreen -> {
+                    if (pickMulti && picked.isNotEmpty()) {
+                        menu.add(0, PICK_DONE, 0, "Done (${picked.size})")
+                            .setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
+                    }
+                }
+            }
+            return true
+        }
         when (val view = top.view) {
             is Viewer -> {
                 menu.add(0, SHARE, 0, "Share").setIcon(R.drawable.ic_share).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
@@ -1557,6 +1679,12 @@ class MainActivity : Activity() {
         when (item.itemId) {
             android.R.id.home -> pop()
             SEARCH -> openSearch()
+            PICK_TOGGLE -> (stack.lastOrNull()?.view as? Viewer)?.media?.let(::togglePick)
+            PICK_DONE -> {
+                val viewer = stack.lastOrNull()?.view as? Viewer
+                if (!pickMulti && viewer?.media != null) finishPick(listOf(viewer.media!!))
+                else finishPick(picked.values.toList())
+            }
             SETTINGS -> push(Screen(settingsView(), "Settings"))
             UNDO -> doUndo()
             REDO -> doRedo()
@@ -1715,7 +1843,7 @@ class MainActivity : Activity() {
                     if (isDestroyed || mySeq != seq) return@runOnUiThread
                     searching = false
                     grid.source = if (ids.isEmpty()) null else Source(
-                        if (includeHidden) MEDIA else visibleSelection(),
+                        if (includeHidden) pickMediaFilter else visibleSelection(),
                         if (includeHidden) null else visibleArgs(),
                         ids,
                     )
@@ -1817,8 +1945,8 @@ class MainActivity : Activity() {
             override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
                 val tile = convertView as? Tile ?: Tile()
                 when (val item = item(position)) {
-                    is Folder -> tile.bind(item.cover, label(item, item.name.lowercase() in ambiguous), key(item) in selected, isPinned(item.path))
-                    is Media -> tile.bind(item, null, item.id in selected, false)
+                    is Folder -> tile.bind(item.cover, label(item, item.name.lowercase() in ambiguous), !picking && key(item) in selected, isPinned(item.path))
+                    is Media -> tile.bind(item, null, if (picking) item.id in picked else item.id in selected, false)
                 }
                 return tile
             }
@@ -1922,6 +2050,13 @@ class MainActivity : Activity() {
             adapter = tilesAdapter
             setOnItemClickListener { _, _, position, _ ->
                 val item = item(position)
+                if (picking) {
+                    when (item) {
+                        is Folder -> open(item)
+                        is Media -> if (pickMulti) togglePick(item) else finishPick(listOf(item))
+                    }
+                    return@setOnItemClickListener
+                }
                 when {
                     mode != null -> key(item)?.let {
                         if (!selected.remove(it)) selected.add(it)
@@ -1932,7 +2067,14 @@ class MainActivity : Activity() {
                 }
             }
             setOnItemLongClickListener { _, _, position, _ ->
-                val key = key(item(position)) ?: return@setOnItemLongClickListener true
+                val item = item(position)
+                if (picking) {
+                    if (item is Media) {
+                        push(Screen(Viewer(this@MainActivity, this.source!!, position - tiles.size), hidden = stack.last().hidden))
+                    }
+                    return@setOnItemLongClickListener true
+                }
+                val key = key(item) ?: return@setOnItemLongClickListener true
                 if (!selected.remove(key)) selected.add(key)
                 anchor = position
                 adding = key in selected

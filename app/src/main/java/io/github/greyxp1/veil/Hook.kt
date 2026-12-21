@@ -1,11 +1,15 @@
 package io.github.greyxp1.veil
 
+import android.app.Activity
 import android.app.AndroidAppHelper
 import android.app.Application
 import android.content.BroadcastReceiver
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.net.Uri
+import android.os.Process
 import android.database.Cursor
 import android.database.MatrixCursor
 import android.database.MergeCursor
@@ -25,7 +29,10 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage
 import java.util.concurrent.Executors
 
 private const val PKG = "com.google.android.providers.media.module"
+private const val PHOTOPICKER_PKG = "com.google.android.photopicker"
 private const val PICKER = "com.android.providers.media.photopicker"
+private const val ACTION_USER_SELECT = "android.provider.action.USER_SELECT_IMAGES_FOR_APP"
+private const val VEIL_PICK_REQ = 0x5645
 private const val DEVICE_FOLDERS = "com.android.providers.media.MEDIA_CATEGORY_TYPE_DEVICE_FOLDERS"
 private const val SUGGESTION_ALBUM = "com.android.providers.media.SEARCH_SUGGESTION_ALBUM"
 private const val SET_PREFIX = "veil/"
@@ -157,6 +164,10 @@ private object Store {
 
 class Hook : IXposedHookLoadPackage {
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
+        if (lpparam.packageName == PHOTOPICKER_PKG) {
+            guard("photopicker handoff") { hookPhotopicker(lpparam.classLoader) }
+            return
+        }
         if (lpparam.packageName != PKG || lpparam.processName != PKG) return
         val cl = lpparam.classLoader
         guard("hiding hook") { hookHiding(cl) }
@@ -167,6 +178,107 @@ class Hook : IXposedHookLoadPackage {
                 override fun afterHookedMethod(param: MethodHookParam) = guard("screen watch") { Store.watch(param.thisObject as Application) }
             })
         }
+    }
+
+    /** Hands off system Photo Picker launches to Veil, then returns standard picker URIs or MediaGrants. */
+    private fun hookPhotopicker(cl: ClassLoader) {
+        val mainActivity = XposedHelpers.findClass("com.android.photopicker.MainActivity", cl)
+        XposedHelpers.findAndHookMethod(
+            mainActivity, "onCreate", Bundle::class.java,
+            object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) = guard("photopicker onCreate") {
+                    if (param.args[0] != null) return@guard
+                    val activity = param.thisObject as Activity
+                    val incoming = activity.intent ?: return@guard
+                    val action = incoming.action ?: return@guard
+                    if (action != MediaStore.ACTION_PICK_IMAGES && action != ACTION_USER_SELECT && action != Intent.ACTION_GET_CONTENT) {
+                        return@guard
+                    }
+                    if (action == Intent.ACTION_GET_CONTENT) {
+                        val types = buildList {
+                            incoming.type?.let { add(it) }
+                            incoming.getStringArrayExtra(Intent.EXTRA_MIME_TYPES)?.let { addAll(it) }
+                        }
+                        if (types.isNotEmpty() && types.any { !it.startsWith("image/") && !it.startsWith("video/") && it != "*/*" }) {
+                            return@guard
+                        }
+                    }
+                    val extraMax = incoming.getIntExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, -1)
+                    val multi = when (action) {
+                        ACTION_USER_SELECT -> true
+                        MediaStore.ACTION_PICK_IMAGES -> extraMax > 1 || incoming.getBooleanExtra(Intent.EXTRA_ALLOW_MULTIPLE, false)
+                        else -> incoming.getBooleanExtra(Intent.EXTRA_ALLOW_MULTIPLE, false)
+                    }
+                    val veilIntent = Intent(ACTION_VEIL_PICK)
+                        .setClassName("io.github.greyxp1.veil", "io.github.greyxp1.veil.MainActivity")
+                        .putExtra(EXTRA_PICK_MULTI, multi)
+                    if (extraMax > 0) veilIntent.putExtra(EXTRA_PICK_MAX, extraMax)
+                    incoming.type?.let { veilIntent.type = it }
+                    incoming.getStringArrayExtra(Intent.EXTRA_MIME_TYPES)?.let {
+                        veilIntent.putExtra(Intent.EXTRA_MIME_TYPES, it)
+                    }
+                    activity.startActivityForResult(veilIntent, VEIL_PICK_REQ)
+                    @Suppress("DEPRECATION")
+                    runCatching { activity.overridePendingTransition(0, 0) }
+                }
+            },
+        )
+        XposedHelpers.findAndHookMethod(
+            mainActivity, "onActivityResult",
+            Int::class.javaPrimitiveType, Int::class.javaPrimitiveType, Intent::class.java,
+            object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) = guard("photopicker onActivityResult") {
+                    if (param.args[0] as Int != VEIL_PICK_REQ) return@guard
+                    param.result = null
+                    val activity = param.thisObject as Activity
+                    val resultCode = param.args[1] as Int
+                    val data = param.args[2] as? Intent
+                    val ids = data?.getLongArrayExtra(EXTRA_PICKED_IDS)
+                    if (resultCode != Activity.RESULT_OK || ids == null || ids.isEmpty()) {
+                        activity.setResult(Activity.RESULT_CANCELED)
+                        activity.finish()
+                        return@guard
+                    }
+                    val incoming = activity.intent
+                    val action = incoming?.action
+                    val userId = runCatching {
+                        XposedHelpers.callMethod(Process.myUserHandle(), "getIdentifier") as Int
+                    }.getOrDefault(0)
+                    val segment = if (action == Intent.ACTION_GET_CONTENT) "picker_get_content" else "picker"
+                    val uris = ids.map { id ->
+                        Uri.parse("content://media/$segment/$userId/$PICKER/media/$id")
+                    }
+                    if (action == ACTION_USER_SELECT) {
+                        val uid = incoming.getIntExtra(Intent.EXTRA_UID, -1)
+                        if (uid >= 0) {
+                            XposedHelpers.callStaticMethod(
+                                MediaStore::class.java, "grantMediaReadForPackage", activity, uid, uris,
+                            )
+                            activity.setResult(Activity.RESULT_OK)
+                        } else {
+                            log("USER_SELECT_IMAGES_FOR_APP missing EXTRA_UID")
+                            activity.setResult(Activity.RESULT_CANCELED)
+                        }
+                        activity.finish()
+                        return@guard
+                    }
+                    val multi = (incoming?.getIntExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, 1) ?: 1) > 1 ||
+                        incoming?.getBooleanExtra(Intent.EXTRA_ALLOW_MULTIPLE, false) == true
+                    val result = Intent().apply {
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        if (uris.size == 1 && !multi) {
+                            this.data = uris[0]
+                        } else {
+                            val clip = ClipData.newUri(activity.contentResolver, "Selected media", uris[0])
+                            for (i in 1 until uris.size) clip.addItem(ClipData.Item(uris[i]))
+                            this.clipData = clip
+                        }
+                    }
+                    activity.setResult(Activity.RESULT_OK, result)
+                    activity.finish()
+                }
+            },
+        )
     }
 
     /** Drops hidden folders from the grid by appending a local_id filter to its picker.db queries. */

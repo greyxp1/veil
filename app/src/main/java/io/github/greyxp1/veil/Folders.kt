@@ -23,6 +23,10 @@ const val UNLOCK_MS = 5 * 60_000L
 const val KEY_SERVER = "server"
 const val KEY_API_KEY = "key"
 const val SEARCH_AUTHORITY = "io.github.greyxp1.veil.search"
+const val ACTION_VEIL_PICK = "io.github.greyxp1.veil.action.PICK"
+const val EXTRA_PICKED_IDS = "io.github.greyxp1.veil.extra.PICKED_IDS"
+const val EXTRA_PICK_MULTI = "io.github.greyxp1.veil.extra.PICK_MULTI"
+const val EXTRA_PICK_MAX = "io.github.greyxp1.veil.extra.PICK_MAX"
 
 const val MEDIA = "media_type IN (1, 3) AND relative_path IS NOT NULL"
 

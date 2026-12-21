@@ -2,5 +2,6 @@
 <resources>
     <string-array name="scope">
         <item>com.google.android.providers.media.module</item>
+        <item>com.google.android.photopicker</item>
     </string-array>
 </resources>
