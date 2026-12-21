@@ -124,6 +124,10 @@ class Viewer(private val activity: MainActivity, val source: Source, private var
         if (source.items.isEmpty()) return
         val prevId = current.media?.id
         val prevIndex = index
+        if (prevId != null && settling == null && !dragging) {
+            val kept = source.items.indexOfFirst { it.id == prevId }
+            if (kept >= 0) index = kept
+        }
         index = index.coerceIn(source.items.indices)
         val newItem = source.items[index]
         val replaced = prevId != null && prevId != newItem.id && settling == null && !dragging

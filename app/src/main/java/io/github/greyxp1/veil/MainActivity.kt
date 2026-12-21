@@ -11,6 +11,7 @@ import android.hardware.biometrics.BiometricPrompt
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ContentResolver
+import android.database.ContentObserver
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Intent
@@ -189,6 +190,15 @@ class MainActivity : Activity() {
     private val hiddenEntry = Folder("")
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var resumed = false
+    private val mediaRefresh = Runnable { if (resumed && stack.isNotEmpty() && !viewing) reload() }
+    private val mediaObserver = object : ContentObserver(mainHandler) {
+        override fun onChange(selfChange: Boolean) {
+            if (!resumed || stack.isEmpty() || viewing) return
+            mainHandler.removeCallbacks(mediaRefresh)
+            mainHandler.postDelayed(mediaRefresh, 250)
+        }
+    }
     private val stack = ArrayList<Screen>()
     private var all: Grid? = null
     private var viewing = false
@@ -269,7 +279,8 @@ class MainActivity : Activity() {
             }
         }
         setContentView(root)
-        window.insetsController?.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        contentResolver.registerContentObserver(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, true, mediaObserver)
+        contentResolver.registerContentObserver(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, true, mediaObserver)
 
         when (intent.action) {
             Intent.ACTION_VIEW -> {
@@ -300,10 +311,15 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        resumed = true
         if (!Lock.open) lock()
         Lock.foreground = true
         extendUnlock()
-        if (viewing || stack.isNotEmpty()) return
+        if (viewing) return
+        if (stack.isNotEmpty()) {
+            reload()
+            return
+        }
         if (Environment.isExternalStorageManager()) {
             start()
         } else if (!asked) {
@@ -329,12 +345,16 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
+        resumed = false
+        mainHandler.removeCallbacks(mediaRefresh)
         Lock.foreground = false
         extendUnlock()
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        mainHandler.removeCallbacks(mediaRefresh)
+        runCatching { contentResolver.unregisterContentObserver(mediaObserver) }
         if (picking && Lock.until != 0L) {
             Lock.until = 0
             saveUnlock()
@@ -635,12 +655,14 @@ class MainActivity : Activity() {
                 val fresh = runCatching { source.fetch(contentResolver, 0, limit) }.getOrNull()
                 runOnUiThread {
                     if (isDestroyed || generation != source.generation) return@runOnUiThread
-                    if (fresh != null) {
+                    val same = fresh != null && fresh.size == source.items.size &&
+                        fresh.indices.all { fresh[it].id == source.items[it].id }
+                    if (fresh != null && !same) {
                         source.items.clear()
                         source.items += fresh
                     }
                     source.finished(fresh ?: source.items, limit)
-                    changed()
+                    if (!same) changed()
                 }
             }
         }
@@ -1583,10 +1605,10 @@ class MainActivity : Activity() {
         val bar = actionBar!!
         if (bar.isShowing) {
             bar.hide()
-            window.insetsController?.hide(WindowInsets.Type.systemBars())
+            window.insetsController?.hide(WindowInsets.Type.statusBars())
         } else {
             bar.show()
-            window.insetsController?.show(WindowInsets.Type.systemBars())
+            window.insetsController?.show(WindowInsets.Type.statusBars())
         }
     }
 
