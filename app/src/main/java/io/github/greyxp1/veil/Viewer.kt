@@ -419,12 +419,15 @@ class Viewer(private val activity: MainActivity, val source: Source, private var
         private fun scale() = FloatArray(9).also(transform::getValues)[Matrix.MSCALE_X]
 
         fun bind(item: Media?, active: Boolean) {
-            if (item?.uri != media?.uri) {
+            if (item?.uri != media?.uri || item?.version != media?.version) {
                 stop()
                 signal?.cancel()
+                // An edited file keeps its old picture until the new one loads.
+                if (item?.uri != media?.uri) {
+                    image.setImageDrawable(item?.let { activity.thumbs.get(it.version) }?.let { BitmapDrawable(resources, it) })
+                    fit()
+                }
                 media = item
-                image.setImageDrawable(item?.let { activity.thumbs.get(it.id) }?.let { BitmapDrawable(resources, it) })
-                fit()
                 if (item != null) load(item)
             }
             media = item

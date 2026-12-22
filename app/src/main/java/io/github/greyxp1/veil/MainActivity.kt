@@ -126,6 +126,7 @@ private const val PICK_DONE = 22
 private const val PICK_TOGGLE = 23
 private const val VIDEO_SAVE = 24
 private const val VIDEO_REPLACE = 25
+private const val UNDO_EDIT = 26
 
 /** Media rows matching a selection, loaded as a first page and then the rest, or the rows for fixed [ids] in their order. */
 class Source(
@@ -209,8 +210,8 @@ class MainActivity : Activity() {
             }
         }
         private val thumbIo = ThreadPoolExecutor(6, 6, 0, TimeUnit.SECONDS, queue)
-    val thumbs = object : LruCache<Long, Bitmap>((Runtime.getRuntime().maxMemory() / 6).toInt()) {
-        override fun sizeOf(key: Long, value: Bitmap) = value.allocationByteCount
+    val thumbs = object : LruCache<Pair<Long, Long>, Bitmap>((Runtime.getRuntime().maxMemory() / 6).toInt()) {
+        override fun sizeOf(key: Pair<Long, Long>, value: Bitmap) = value.allocationByteCount
     }
 
     private val storage = Environment.getExternalStorageDirectory()
@@ -221,6 +222,10 @@ class MainActivity : Activity() {
     private var rows: List<Media> = emptyList()
     private var folders: MutableMap<String, Folder> = LinkedHashMap()
     private var indexGeneration = 0
+    private val versions by lazy { Versions(applicationContext) }
+
+    /** The photo open in another app's editor. */
+    private var editing: Media? = null
     private val hiddenEntry = Folder("")
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -357,6 +362,7 @@ class MainActivity : Activity() {
         if (!Lock.open) lock()
         Lock.foreground = true
         extendUnlock()
+        editing?.let(::finishEdit)
         if (viewing) return
         if (stack.isNotEmpty()) {
             reload()
@@ -382,7 +388,10 @@ class MainActivity : Activity() {
 
     private fun start() {
         push(Screen(Home("All", ::mainFolders, ::visibleSource, { null }, start = 1, main = true), parent = ""))
-        Ops.run { sweep(emptyList()) }
+        Ops.run {
+            sweep(emptyList())
+            versions.expire()
+        }
         reindex()
     }
 
@@ -609,6 +618,7 @@ class MainActivity : Activity() {
                 Ops.run {
                     val ok = items.count { m -> runCatching { contentResolver.delete(m.uri, null, null) > 0 }.getOrDefault(false) }
                     sweep(items.map { it.path })
+                    for (id in ids) versions.forget(id)
                     runOnUiThread {
                         if (ok < items.size) toast("Couldn't delete some files")
                         reload()
@@ -841,6 +851,59 @@ class MainActivity : Activity() {
             push(Screen(VideoEditor(this, media), title = "Edit video", hidden = stack.lastOrNull()?.hidden == true))
             return
         }
+        val file = File(storage, media.path + media.name)
+        if (media.id < 0 || !file.exists()) return openEditor(media)
+        Ops.run {
+            val kept = runCatching { versions.keep(media.id, file) }.onFailure { Log.w("Veil", "Keeping $file failed", it) }.isSuccess
+            runOnUiThread {
+                if (isDestroyed) return@runOnUiThread
+                if (!kept) return@runOnUiThread toast("Couldn't keep the original")
+                editing = media
+                openEditor(media)
+            }
+        }
+    }
+
+    /** Picks up what another app's editor did to [media]. */
+    private fun finishEdit(media: Media) {
+        editing = null
+        val file = File(storage, media.path + media.name)
+        Ops.run {
+            versions.dropUnchanged(media.id, file)
+            scanPaths(listOf(file.path))
+            runOnUiThread { showEdit() }
+        }
+    }
+
+    private fun undoEdit(media: Media) {
+        AlertDialog.Builder(this)
+            .setMessage("Undo the last edit to this ${if (media.video) "video" else "photo"}?")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Undo") { _, _ ->
+                (stack.lastOrNull()?.view as? Viewer)?.stop()
+                val file = File(storage, media.path + media.name)
+                val busy = BusyProgress("Undoing edit…")
+                Ops.run {
+                    val result = runCatching { versions.undo(media.id, file) }.onFailure { Log.w("Veil", "Undoing the edit of $file failed", it) }
+                    scanPaths(listOfNotNull(file.path, result.getOrNull()?.path))
+                    busy.dismiss()
+                    runOnUiThread {
+                        toast(if (result.isFailure) "Couldn't undo the edit" else if (result.getOrNull() == null) "Nothing to undo" else "Undid edit")
+                        showEdit()
+                    }
+                }
+            }
+            .show()
+    }
+
+    private fun showEdit() {
+        if (isDestroyed) return
+        (stack.lastOrNull()?.view as? Viewer)?.reloadInfo()
+        refreshMenu()
+        reload()
+    }
+
+    private fun openEditor(media: Media) {
         try {
             startActivity(
                 Intent(Intent.ACTION_EDIT).setDataAndType(media.uri, media.mime)
@@ -892,22 +955,21 @@ class MainActivity : Activity() {
                         label.text = "Saving video… $pct%"
                     }
                 }
-                if (replace && target.exists()) {
-                    if (!tmp.renameTo(target)) {
-                        tmp.copyTo(target, overwrite = true)
-                        tmp.delete()
-                    }
-                } else {
-                    if (!tmp.renameTo(target)) {
-                        tmp.copyTo(target, overwrite = true)
-                        tmp.delete()
-                    }
+                val replacing = replace && media.id >= 0 && target.exists()
+                if (replacing) versions.keep(media.id, target)
+                if (!tmp.renameTo(target)) {
+                    tmp.copyTo(target, overwrite = true)
+                    tmp.delete()
                 }
                 val latch = CountDownLatch(1)
                 MediaScannerConnection.scanFile(applicationContext, arrayOf(target.absolutePath), arrayOf("video/mp4")) { _, _ ->
                     latch.countDown()
                 }
                 latch.await(5, TimeUnit.SECONDS)
+                if (replacing) {
+                    queryMedia(contentResolver, "relative_path = ? AND _display_name = ?", arrayOf(media.path, target.name))
+                        .firstOrNull()?.let { versions.move(media.id, it.id) }
+                }
             }.exceptionOrNull()
             if (err != null) tmp.delete()
             runOnUiThread {
@@ -1143,6 +1205,7 @@ class MainActivity : Activity() {
         val busy = BusyProgress("Saving…")
         Ops.run {
             val error = runCatching {
+                versions.keep(media.id, file)
                 writeMetadata(media, file, cacheDir, old, new)
                 val target = File(file.parentFile, new.name)
                 if (new.name != old.name && !file.renameTo(target)) throw IOException("Couldn't rename $file")
@@ -1156,8 +1219,7 @@ class MainActivity : Activity() {
             runOnUiThread {
                 if (isDestroyed) return@runOnUiThread
                 if (error != null) toast("Couldn't save all of the metadata")
-                (stack.lastOrNull()?.view as? Viewer)?.reloadInfo()
-                reload()
+                showEdit()
             }
         }
     }
@@ -2008,6 +2070,9 @@ class MainActivity : Activity() {
                     menu.add(0, MOVE, 0, "Move").setIcon(R.drawable.ic_move).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
                     menu.add(0, DELETE, 0, "Delete").setIcon(R.drawable.ic_delete).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
                 }
+                if (!view.source.trashedOnly && view.media?.let { versions.has(it.id) } == true) {
+                    menu.add(0, UNDO_EDIT, 0, "Undo edit").setIcon(R.drawable.ic_undo).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
+                }
             }
             is Grid -> {
                 if (view.source?.trashedOnly != true) {
@@ -2057,6 +2122,7 @@ class MainActivity : Activity() {
             }
             SETTINGS -> push(Screen(settingsView(), "Settings"))
             UNDO -> doUndo()
+            UNDO_EDIT -> (stack.last().view as? Viewer)?.media?.let(::undoEdit)
             REDO -> doRedo()
             TRASH -> openTrash()
             EMPTY_TRASH -> activeGrid()?.source?.let(::emptyTrash)
@@ -2942,11 +3008,11 @@ class MainActivity : Activity() {
             play.visibility = if (text == null && item?.video == true) VISIBLE else GONE
             pinBadge.visibility = if (text != null && pinnedTile) VISIBLE else GONE
             foreground = if (checked) selection else ripple
-            if (item?.uri == media?.uri) return
+            if (item?.uri == media?.uri && item?.version == media?.version) return
             media = item
             signal?.cancel()
             image.animate().cancel()
-            val cached = item?.let { thumbs.get(it.id) }
+            val cached = item?.let { thumbs.get(it.version) }
             image.alpha = 1f
             image.setImageBitmap(cached)
             if (item == null || cached != null) return
@@ -2959,9 +3025,9 @@ class MainActivity : Activity() {
                 } catch (_: Throwable) {
                     null
                 } ?: return@execute
-                thumbs.put(item.id, bitmap)
+                thumbs.put(item.version, bitmap)
                 image.post {
-                    if (media?.uri == item.uri) {
+                    if (media?.version == item.version) {
                         image.alpha = 0f
                         image.setImageBitmap(bitmap)
                         image.animate().alpha(1f).setDuration(120).start()
