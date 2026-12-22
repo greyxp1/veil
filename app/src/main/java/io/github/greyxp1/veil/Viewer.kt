@@ -49,6 +49,8 @@ class Viewer(private val activity: MainActivity, val source: Source, private var
     private var pinched = false
     private var settling: ValueAnimator? = null
     private val current get() = pages[1]
+    var leaving = false
+        private set
     val media get() = source.items.getOrNull(index)
 
     private val dp get() = resources.displayMetrics.density
@@ -278,8 +280,13 @@ class Viewer(private val activity: MainActivity, val source: Source, private var
         }
     }
 
-    /** Plays a quick shrink-and-fade on the current item when deleting or moving it out of the viewer. */
-    fun animateOut() {
+    /** Plays a quick shrink-and-fade on the current item when deleting or moving it out of the viewer, then calls [end]. */
+    fun animateOut(end: () -> Unit) {
+        leaving = true
+        postDelayed({
+            leaving = false
+            end()
+        }, 160)
         current.animate().cancel()
         current.animate()
             .alpha(0f)

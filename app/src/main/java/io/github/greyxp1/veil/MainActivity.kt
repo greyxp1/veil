@@ -93,6 +93,7 @@ import java.util.concurrent.LinkedBlockingDeque
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -132,6 +133,8 @@ class Source(
     val args: Array<String>? = null,
     private val ids: List<Long>? = null,
     val trashedOnly: Boolean = false,
+    /** Whether a moved file still belongs here, before the next fetch confirms it. */
+    val accepts: (Media) -> Boolean = { true },
 ) {
     val items = ArrayList<Media>()
     /** Whether [items] run newest first rather than in the order of [ids]. */
@@ -179,7 +182,20 @@ private object Lock {
 
 /** Process-scoped serial executor for file mutations so activity restarts never abort moves mid-flight. */
 private object Ops {
-    val io: ExecutorService = Executors.newSingleThreadExecutor()
+    private val io: ExecutorService = Executors.newSingleThreadExecutor()
+    private val pending = AtomicInteger()
+    val busy get() = pending.get() > 0
+
+    fun run(task: () -> Unit) {
+        pending.incrementAndGet()
+        io.execute {
+            try {
+                task()
+            } finally {
+                pending.decrementAndGet()
+            }
+        }
+    }
 }
 
 class MainActivity : Activity() {
@@ -204,11 +220,17 @@ class MainActivity : Activity() {
     private val pinned = ArrayList<String>()
     private var rows: List<Media> = emptyList()
     private var folders: MutableMap<String, Folder> = LinkedHashMap()
+    private var indexGeneration = 0
     private val hiddenEntry = Folder("")
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var resumed = false
-    private val mediaRefresh = Runnable { if (resumed && stack.isNotEmpty() && !viewing) reload() }
+    private val mediaRefresh = object : Runnable {
+        override fun run() {
+            // Files still being moved would jump back to their old place.
+            if (Ops.busy) mainHandler.postDelayed(this, 250) else if (resumed && stack.isNotEmpty() && !viewing) reload()
+        }
+    }
     private val mediaObserver = object : ContentObserver(mainHandler) {
         override fun onChange(selfChange: Boolean) {
             if (!resumed || stack.isEmpty() || viewing) return
@@ -360,7 +382,7 @@ class MainActivity : Activity() {
 
     private fun start() {
         push(Screen(Home("All", ::mainFolders, ::visibleSource, start = 1, main = true), parent = ""))
-        Ops.io.execute { sweep(emptyList()) }
+        Ops.run { sweep(emptyList()) }
         reindex()
     }
 
@@ -497,13 +519,18 @@ class MainActivity : Activity() {
         .singleOrNull()
 
     private fun hiddenSource() =
-        Source("$pickMediaFilter AND (${hidden.joinToString(" OR ") { "relative_path LIKE ? ESCAPE '\\'" }})", visibleArgs())
+        Source("$pickMediaFilter AND (${hidden.joinToString(" OR ") { "relative_path LIKE ? ESCAPE '\\'" }})", visibleArgs()) { isHidden(it.path) }
 
-    /** Everything in a folder and its subfolders, without the hidden ones of a visible folder. */
-    private fun folderSource(folder: Folder): Source {
-        val under = arrayOf(escapeLike(folder.path) + "%")
-        return if (isHidden(folder.path)) Source("$pickMediaFilter AND relative_path LIKE ? ESCAPE '\\'", under)
-        else Source("${visibleSelection()} AND relative_path LIKE ? ESCAPE '\\'", visibleArgs() + under)
+    /** Whether [media] shows in the folder at [path], which leaves out the hidden subfolders of a visible folder. */
+    private fun shows(path: String, media: Media) = media.path.isUnder(path) && (isHidden(path) || !isHidden(media.path))
+
+    /** Everything in a folder and its subfolders. */
+    private fun folderSource(path: String): Source {
+        val secret = isHidden(path)
+        return Source(
+            (if (secret) pickMediaFilter else visibleSelection()) + " AND relative_path LIKE ? ESCAPE '\\'",
+            (if (secret) emptyArray() else visibleArgs()) + (escapeLike(path) + "%"),
+        ) { shows(path, it) }
     }
 
     /** Direct hidden folders (subfolders of the single hidden root, with pins first). */
@@ -536,7 +563,7 @@ class MainActivity : Activity() {
 
     private fun visibleArgs() = hidden.map { escapeLike(it) + "%" }.toTypedArray()
 
-    private fun visibleSource() = Source(visibleSelection(), visibleArgs())
+    private fun visibleSource() = Source(visibleSelection(), visibleArgs()) { !isHidden(it.path) }
 
     private fun open(folder: Folder) {
         when {
@@ -545,7 +572,7 @@ class MainActivity : Activity() {
             }
             else -> {
                 val secret = isHidden(folder.path)
-                val home = { Home(folder.name, { children(folder) }, { folderSource(folder) }, start = if (folder.count > 0) 0 else 1) }
+                val home = { Home(folder.name, { children(folder) }, { folderSource(folder.path) }, start = if (folder.count > 0) 0 else 1) }
                 val view = { push(Screen(home(), parent = folder.path, folder = folder, hidden = secret)) }
                 if (secret && stack.none { it.hidden }) requireUnlock(force = true, action = view) else view()
             }
@@ -557,12 +584,16 @@ class MainActivity : Activity() {
         push(Screen(Grid({ emptyList() }, src), "Trash"))
     }
 
-    private fun restoreFromTrash(items: List<Media>) = Ops.io.execute {
-        val values = ContentValues().apply { put(MediaStore.MediaColumns.IS_TRASHED, 0) }
-        val ok = items.count { m -> runCatching { contentResolver.update(m.uri, values, null, null) > 0 }.getOrDefault(false) }
-        runOnUiThread {
-            if (ok < items.size) toast("Couldn't restore some files")
-            reload()
+    private fun restoreFromTrash(items: List<Media>) {
+        val ids = items.mapTo(HashSet()) { it.id }
+        preview(trash = true) { m -> m.takeIf { it.id !in ids } }
+        Ops.run {
+            val values = ContentValues().apply { put(MediaStore.MediaColumns.IS_TRASHED, 0) }
+            val ok = items.count { m -> runCatching { contentResolver.update(m.uri, values, null, null) > 0 }.getOrDefault(false) }
+            runOnUiThread {
+                if (ok < items.size) toast("Couldn't restore some files")
+                reload()
+            }
         }
     }
 
@@ -572,7 +603,9 @@ class MainActivity : Activity() {
             .setMessage(if (items.size == 1) "Permanently delete 1 item?" else "Permanently delete ${items.size} items?")
             .setNegativeButton("Cancel", null)
             .setPositiveButton("Delete") { _, _ ->
-                Ops.io.execute {
+                val ids = items.mapTo(HashSet()) { it.id }
+                preview(trash = true) { m -> m.takeIf { it.id !in ids } }
+                Ops.run {
                     val ok = items.count { m -> runCatching { contentResolver.delete(m.uri, null, null) > 0 }.getOrDefault(false) }
                     sweep(items.map { it.path })
                     runOnUiThread {
@@ -584,7 +617,7 @@ class MainActivity : Activity() {
             .show()
     }
 
-    private fun emptyTrash(source: Source) = Ops.io.execute {
+    private fun emptyTrash(source: Source) = Ops.run {
         val allTrashed = runCatching { source.fetchAll(contentResolver) }.getOrDefault(emptyList())
         runOnUiThread {
             if (allTrashed.isEmpty()) toast("Trash is empty") else deleteForever(allTrashed)
@@ -644,25 +677,74 @@ class MainActivity : Activity() {
 
     // Loading
 
-    /** Shows MediaStore's folders first, then adds empty ones once the slower walk over storage finishes. */
-    private fun reindex() = runIo {
-        val loaded = runCatching { queryMedia(contentResolver, pickMediaFilter) }.getOrNull() ?: return@runIo
-        val index = buildFolders(loaded)
-        val show = { found: MutableMap<String, Folder> ->
-            runOnUiThread {
-                if (isDestroyed) return@runOnUiThread
-                rows = loaded
-                folders = found
-                changed()
+    /** Shows MediaStore's folders and known empty ones first, then finds new empty ones with a slower walk over storage. */
+    private fun reindex() {
+        val generation = ++indexGeneration
+        val empty = folders.values.filter { it.count == 0 }
+        runIo {
+            val loaded = runCatching { queryMedia(contentResolver, pickMediaFilter) }.getOrNull() ?: return@runIo
+            val index = buildFolders(loaded)
+            val show = { found: MutableMap<String, Folder> ->
+                runOnUiThread {
+                    if (isDestroyed || generation != indexGeneration) return@runOnUiThread
+                    rows = loaded
+                    folders = found
+                    changed()
+                }
+            }
+            val known = LinkedHashMap(index)
+            for (folder in empty) if (File(storage, folder.path).list()?.isEmpty() == true) known.putIfAbsent(folder.path.lowercase(), folder)
+            show(known)
+            if (!picking) {
+                runCatching { index.addEmptyFolders(storage, loaded) }.onFailure { Log.w("Veil", "Listing folders failed", it) }
+                show(index)
+                runOnUiThread { if (generation == indexGeneration) closeRemoved() }
             }
         }
-        show(LinkedHashMap(index))
-        if (!picking) {
-            runCatching { index.addEmptyFolders(storage, loaded) }.onFailure { Log.w("Veil", "Listing folders failed", it) }
-            show(index)
-            runOnUiThread { closeRemoved() }
+    }
+
+    /**
+     * Shows a change to files while it's still being made, until [reload] brings in the real result. [change] returns
+     * the new state of a file, or null once it's gone from the library, or from the trash if [trash] is set. Empty
+     * folders under [removed] go too.
+     */
+    private fun preview(trash: Boolean = false, removed: List<String> = emptyList(), change: (Media) -> Media?) {
+        if (!trash) {
+            indexGeneration++
+            val empty = folders.values.filter { f -> f.count == 0 && removed.none { f.path.isUnder(it) } }
+            rows = rows.mapNotNull(change)
+            folders = buildFolders(rows).apply { for (f in empty) putIfAbsent(f.path.lowercase(), f) }
+        }
+        for (source in sources()) {
+            if (source.trashedOnly != trash) continue
+            source.generation++
+            val kept = source.items.mapNotNull(change).filter(source.accepts)
+            source.items.clear()
+            source.items += kept
+        }
+        changed()
+        closeRemoved()
+    }
+
+    /** Previews moved folders. Hidden ones only show up at their new place once they're hidden there too. */
+    private fun previewFolderMoves(moves: List<Pair<String, String>>) = preview(removed = moves.map { it.first }) { m ->
+        val (from, to) = moves.find { m.path.isUnder(it.first) } ?: return@preview m
+        if (hidden.any { it.isUnder(from) }) null else m.copy(path = to + m.path.substring(from.length))
+    }
+
+    /** Animates the photo out of the viewer, if it's open, which only moves on to the next one afterwards. */
+    private fun animateOut() {
+        (stack.lastOrNull()?.view as? Viewer)?.animateOut {
+            if (!isDestroyed) {
+                changed()
+                closeRemoved()
+            }
         }
     }
+
+    private fun sources() = stack.flatMap { screen ->
+        grids(screen.view).mapNotNull { it.source } + listOfNotNull((screen.view as? Viewer)?.source)
+    }.distinct()
 
     /** Leaves folders that no longer exist. */
     private fun closeRemoved() {
@@ -698,7 +780,7 @@ class MainActivity : Activity() {
     private fun reload() {
         if (isDestroyed) return
         reindex()
-        for (source in stack.flatMap { screen -> grids(screen.view).mapNotNull { it.source } + listOfNotNull((screen.view as? Viewer)?.source) }.distinct()) {
+        for (source in sources()) {
             val generation = ++source.generation
             val limit = max(source.items.size, PAGE)
             source.loading = true
@@ -723,7 +805,7 @@ class MainActivity : Activity() {
         for (screen in stack.toList()) {
             (screen.view as? Home)?.refresh() ?: activeGrid(screen.view)?.refresh()
             (screen.view as? SearchScreen)?.updateStatus()
-            (screen.view as? Viewer)?.let { if (it.source.items.isEmpty()) pop() else it.refresh() }
+            (screen.view as? Viewer)?.takeUnless { it.leaving }?.let { if (it.source.items.isEmpty()) pop() else it.refresh() }
         }
     }
 
@@ -801,7 +883,7 @@ class MainActivity : Activity() {
         }
         val dlg = AlertDialog.Builder(this).setView(box).setCancelable(false).create().also { it.show() }
 
-        Ops.io.execute {
+        Ops.run {
             val err = runCatching {
                 editor.saveTo(tmp) { pct ->
                     runOnUiThread {
@@ -1058,7 +1140,7 @@ class MainActivity : Activity() {
 
     private fun saveInfo(media: Media, file: File, old: Metadata, new: Metadata) {
         val busy = BusyProgress("Saving…")
-        Ops.io.execute {
+        Ops.run {
             val error = runCatching {
                 writeMetadata(media, file, cacheDir, old, new)
                 val target = File(file.parentFile, new.name)
@@ -1360,8 +1442,9 @@ class MainActivity : Activity() {
     }
 
     private fun moveFolders(chosen: List<Folder>, targetParent: String, onDone: (() -> Unit)? = null) {
+        previewFolderMoves(chosen.map { it.path to targetParent + it.name + "/" }.filterNot { (from, to) -> to.isUnder(from) })
         val busy = BusyProgress("Moving folders…")
-        Ops.io.execute {
+        Ops.run {
             var failed = 0
             val movedMap = ArrayList<Pair<String, String>>()
             val toScan = LinkedHashSet<String>()
@@ -1409,8 +1492,9 @@ class MainActivity : Activity() {
     }
 
     private fun performBatchFolderMove(pairs: List<Pair<String, String>>) {
+        previewFolderMoves(pairs)
         val busy = BusyProgress("Moving folders…")
-        Ops.io.execute {
+        Ops.run {
             val moved = ArrayList<Pair<String, String>>()
             val toScan = LinkedHashSet<String>()
             for ((oldPath, newPath) in pairs) {
@@ -1463,8 +1547,9 @@ class MainActivity : Activity() {
     }
 
     private fun performFolderMove(oldPath: String, newPath: String, record: Boolean = false, onDone: (() -> Unit)? = null) {
+        previewFolderMoves(listOf(oldPath to newPath))
         val busy = BusyProgress("Renaming folder…")
-        Ops.io.execute {
+        Ops.run {
             val srcDir = File(storage, oldPath)
             val dstDir = File(storage, newPath)
             dstDir.parentFile?.mkdirs()
@@ -1493,8 +1578,13 @@ class MainActivity : Activity() {
     }
 
     private fun moveFilesByPath(pairs: List<Pair<String, String>>) {
+        val targets = pairs.toMap()
+        preview { m ->
+            val target = targets[File(storage, m.path + m.name).path]?.let(::File) ?: return@preview m
+            m.copy(path = target.parentFile!!.toRelativeString(storage) + "/", name = target.name)
+        }
         val busy = BusyProgress("Moving ${pairs.size} items…")
-        Ops.io.execute {
+        Ops.run {
             val affectedDirs = LinkedHashSet<String>()
             val scannedFiles = ArrayList<String>()
             var done = 0
@@ -1524,9 +1614,11 @@ class MainActivity : Activity() {
     }
 
     private fun move(items: List<Media>, path: String, record: Boolean = true) {
-        (stack.lastOrNull()?.view as? Viewer)?.animateOut()
+        val ids = items.mapTo(HashSet()) { it.id }
+        animateOut()
+        preview { if (it.id in ids) it.copy(path = path) else it }
         val busy = BusyProgress("Moving ${items.size} items…")
-        Ops.io.execute {
+        Ops.run {
             val destDir = File(storage, path).apply { mkdirs() }
             val movedFiles = ArrayList<Pair<String, String>>()
             val movedUris = ArrayList<Pair<Uri, String>>()
@@ -1578,7 +1670,7 @@ class MainActivity : Activity() {
                         "move",
                         undo = {
                             if (movedFiles.isNotEmpty()) moveFilesByPath(movedFiles.map { it.second to it.first })
-                            if (movedUris.isNotEmpty()) Ops.io.execute {
+                            if (movedUris.isNotEmpty()) Ops.run {
                                 for ((uri, oldPath) in movedUris) {
                                     runCatching { contentResolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.RELATIVE_PATH, oldPath) }, null, null) }
                                 }
@@ -1588,7 +1680,7 @@ class MainActivity : Activity() {
                         },
                         redo = {
                             if (movedFiles.isNotEmpty()) moveFilesByPath(movedFiles)
-                            if (movedUris.isNotEmpty()) Ops.io.execute {
+                            if (movedUris.isNotEmpty()) Ops.run {
                                 for ((uri, _) in movedUris) {
                                     runCatching { contentResolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.RELATIVE_PATH, path) }, null, null) }
                                 }
@@ -1610,8 +1702,10 @@ class MainActivity : Activity() {
     private fun delete(media: List<Media>, chosen: List<Folder>, onDone: (() -> Unit)? = null) {
         val ids = media.mapTo(HashSet()) { it.id }
         val items = if (chosen.isEmpty()) media else rows.filter { m -> m.id in ids || chosen.any { m.path.isUnder(it.path) } }
+        val gone = items.mapTo(HashSet()) { it.id }
+        val hide = { preview(removed = chosen.map { it.path }) { m -> m.takeIf { it.id !in gone } } }
         val run = {
-            Ops.io.execute {
+            Ops.run {
                 val values = ContentValues().apply { put(MediaStore.MediaColumns.IS_TRASHED, 1) }
                 val trashedUris = ArrayList<Uri>()
                 // MediaProvider only trashes items one URI at a time.
@@ -1626,14 +1720,15 @@ class MainActivity : Activity() {
                 runOnUiThread {
                     if (trashedUris.isNotEmpty()) {
                         val restore = {
-                            Ops.io.execute {
+                            Ops.run {
                                 val v = ContentValues().apply { put(MediaStore.MediaColumns.IS_TRASHED, 0) }
                                 for (u in trashedUris) runCatching { contentResolver.update(u, v, null, null) }
                                 runOnUiThread { if (!isDestroyed) reload() }
                             }
                         }
                         val retrash = {
-                            Ops.io.execute {
+                            hide()
+                            Ops.run {
                                 val v = ContentValues().apply { put(MediaStore.MediaColumns.IS_TRASHED, 1) }
                                 for (u in trashedUris) runCatching { contentResolver.update(u, v, null, null) }
                                 sweep(emptied)
@@ -1665,7 +1760,8 @@ class MainActivity : Activity() {
             .setMessage(message)
             .setNegativeButton("Cancel", null)
             .setPositiveButton("Delete") { _, _ ->
-                (stack.lastOrNull()?.view as? Viewer)?.animateOut()
+                animateOut()
+                hide()
                 run()
             }
             .show()
@@ -1710,7 +1806,9 @@ class MainActivity : Activity() {
         val viewer = stack.lastOrNull()?.view as? Viewer
         if (viewer?.dismissInfo() == true) return
         val grid = activeGrid()
-        if (grid?.mode != null) grid.mode?.finish() else pop()
+        if (grid?.mode != null) return grid.mode!!.finish()
+        pop()
+        closeRemoved()
     }
 
     /** Takes over back only when it should do something other than leave Veil. */
@@ -1726,6 +1824,8 @@ class MainActivity : Activity() {
         val top = stack.last()
         holder.removeAllViews()
         holder.addView(top.view)
+        // A list that changed while off screen would otherwise first draw its old rows.
+        grids(top.view).forEach { it.requestLayout() }
         top.view.animate().cancel()
         when {
             direction > 0 && top.view is Viewer -> {
