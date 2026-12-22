@@ -381,7 +381,7 @@ class MainActivity : Activity() {
         startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.fromParts("package", packageName, null)))
 
     private fun start() {
-        push(Screen(Home("All", ::mainFolders, ::visibleSource, start = 1, main = true), parent = ""))
+        push(Screen(Home("All", ::mainFolders, ::visibleSource, { null }, start = 1, main = true), parent = ""))
         Ops.run { sweep(emptyList()) }
         reindex()
     }
@@ -524,12 +524,13 @@ class MainActivity : Activity() {
     /** Whether [media] shows in the folder at [path], which leaves out the hidden subfolders of a visible folder. */
     private fun shows(path: String, media: Media) = media.path.isUnder(path) && (isHidden(path) || !isHidden(media.path))
 
-    /** Everything in a folder and its subfolders. */
-    private fun folderSource(path: String): Source {
+    /** Everything in a folder and its subfolders, or just [ids] from it. */
+    private fun folderSource(path: String, ids: List<Long>? = null): Source {
         val secret = isHidden(path)
         return Source(
             (if (secret) pickMediaFilter else visibleSelection()) + " AND relative_path LIKE ? ESCAPE '\\'",
             (if (secret) emptyArray() else visibleArgs()) + (escapeLike(path) + "%"),
+            ids,
         ) { shows(path, it) }
     }
 
@@ -568,11 +569,11 @@ class MainActivity : Activity() {
     private fun open(folder: Folder) {
         when {
             folder === hiddenEntry -> requireUnlock(force = true) {
-                push(Screen(Home("Hidden", ::hiddenFolders, ::hiddenSource), parent = hiddenRoot()?.path, hidden = true))
+                push(Screen(Home("Hidden", ::hiddenFolders, ::hiddenSource, { hiddenRoot()?.path }), parent = hiddenRoot()?.path, hidden = true))
             }
             else -> {
                 val secret = isHidden(folder.path)
-                val home = { Home(folder.name, { children(folder) }, { folderSource(folder.path) }, start = if (folder.count > 0) 0 else 1) }
+                val home = { Home(folder.name, { children(folder) }, { folderSource(folder.path) }, { folder.path }, start = if (folder.count > 0) 0 else 1) }
                 val view = { push(Screen(home(), parent = folder.path, folder = folder, hidden = secret)) }
                 if (secret && stack.none { it.hidden }) requireUnlock(force = true, action = view) else view()
             }
@@ -2286,18 +2287,20 @@ class MainActivity : Activity() {
 
     /**
      * The media of a folder and all its subfolders beside the list of those subfolders, switched by swiping or from
-     * [tabs]. Without subfolders only the media shows, except on the [main] screen.
+     * [tabs]. Without subfolders only the media shows, and only the list when it has room for everything in the folder
+     * at [own], except on the [main] screen.
      */
     private inner class Home(
         title: String,
         folderTiles: () -> List<Folder>,
         private val media: () -> Source,
+        own: () -> String?,
         start: Int = 0,
         private val main: Boolean = false,
     ) : FrameLayout(this@MainActivity) {
-        val pages = listOf(Grid({ emptyList() }, media()), Grid(folderTiles, null))
-        private val single get() = !main && pages[1].tiles.isEmpty()
-        private var page = if (single) 0 else start
+        val pages = listOf(Grid({ emptyList() }, media()), Grid(folderTiles, null, own))
+        private val only get() = if (main) null else if (pages[1].tiles.isEmpty()) 0 else if (pages[1].complete) 1 else null
+        private var page = only ?: start
         val grid get() = pages[page]
         private val labels = listOf(title, "Folders").mapIndexed { i, name ->
             TextView(context).apply {
@@ -2309,7 +2312,7 @@ class MainActivity : Activity() {
                 isSingleLine = true
                 ellipsize = TextUtils.TruncateAt.END
                 setPadding(dp(12), 0, dp(12), 0)
-                setOnClickListener { settle(i) }
+                setOnClickListener { settle(only ?: i) }
             }
         }
         val tabs = LinearLayout(context).apply { labels.forEach { addView(it, LinearLayout.LayoutParams(-2, -1)) } }
@@ -2326,18 +2329,18 @@ class MainActivity : Activity() {
 
         init {
             pages.forEach { addView(it) }
-            place()
             showTabs()
         }
 
         private fun showTabs() {
-            labels[1].visibility = if (single) GONE else VISIBLE
+            labels[1].visibility = if (only != null) GONE else VISIBLE
+            place()
         }
 
         fun refresh() {
             pages.forEach { it.refresh() }
             showTabs()
-            if (single && page == 1) settle(0)
+            only?.let { if (it != page) settle(it) }
         }
 
         /** Follows changes to which folders are hidden. */
@@ -2350,7 +2353,7 @@ class MainActivity : Activity() {
             val distance = i - position
             view.translationX = distance * width
             view.visibility = if (abs(distance) < 1) VISIBLE else INVISIBLE
-            labels[i].alpha = 1 - 0.5f * abs(distance)
+            labels[i].alpha = if (only != null) 1f else 1 - 0.5f * abs(distance)
         }
 
         private fun settle(target: Int) {
@@ -2371,7 +2374,11 @@ class MainActivity : Activity() {
             }
         }
 
-        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) = place()
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            place()
+            // How many folders fit open depends on the size.
+            post(::refresh)
+        }
 
         // Also makes the scrollbar wait for a drag, so taps on its handle reach the photo under it.
         override fun shouldDelayChildPressedState() = true
@@ -2395,7 +2402,7 @@ class MainActivity : Activity() {
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = ev.x - downX
-                    if (single || grid.mode != null || abs(dx) < slop || abs(dx) < abs(ev.y - downY) * 1.5f) return false
+                    if (only != null || grid.mode != null || abs(dx) < slop || abs(dx) < abs(ev.y - downY) * 1.5f) return false
                     settling?.cancel()
                     downX = ev.x
                     dragStart = position
@@ -2424,8 +2431,11 @@ class MainActivity : Activity() {
         }
     }
 
-    /** A line of a [Grid], either a month's [title] or a row of [count] tiles from [start]. */
-    private class Line(val title: String?, val start: Int = 0, val count: Int = 0)
+    /** A line of a [Grid], either the [title] of a month or [folder] or a row of [count] tiles from [start]. */
+    private class Line(val title: String?, val start: Int = 0, val count: Int = 0, val folder: Folder? = null)
+
+    /** The [media] of the folder at [path], listed under its heading. */
+    private class Group(val path: String, val media: List<Media>)
 
     /** The part of a [Grid] from [line] on, shown by name while dragging the scrollbar. */
     private class Section(val name: String, val line: Int) {
@@ -2435,8 +2445,14 @@ class MainActivity : Activity() {
     /**
      * Folder tiles followed by the media of a [Source], under a heading per month when they're sorted by date. Long
      * press selects a tile, and dragging on extends the selection over the range from it, scrolling near the edges.
+     * With [own], the smallest folders list their media under a heading instead, as far as that fits on the screen, and
+     * the media directly in the folder at that path comes first if everything does.
      */
-    private inner class Grid(private val folderTiles: () -> List<Folder>, source: Source?) : ListView(this@MainActivity) {
+    private inner class Grid(
+        private val folderTiles: () -> List<Folder>,
+        source: Source?,
+        private val own: (() -> String?)? = null,
+    ) : ListView(this@MainActivity) {
         var source = source
             set(value) {
                 field = value
@@ -2447,6 +2463,12 @@ class MainActivity : Activity() {
         var tiles: List<Folder> = emptyList()
             private set
         private var ambiguous: Set<String> = emptySet()
+        private val entries = ArrayList<Any>()
+        private var groups: List<Group> = emptyList()
+
+        /** Whether everything in the folder at [own] is listed. */
+        var complete = false
+            private set
         private val selected = LinkedHashSet<Any>()
         var mode: ActionMode? = null
         private var anchor = -1
@@ -2469,7 +2491,7 @@ class MainActivity : Activity() {
             override fun isEnabled(position: Int) = false
             override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
                 val line = lines[position]
-                if (line.title != null) return (convertView as? TextView ?: heading()).apply { text = line.title }
+                if (line.title != null) return (convertView as? TextView ?: heading()).also { bindHeading(it, line) }
                 return (convertView as? Row ?: Row()).also { it.bind(line) }
             }
 
@@ -2478,11 +2500,27 @@ class MainActivity : Activity() {
             override fun getSectionForPosition(position: Int) = months.indexOfLast { it.line <= position }.coerceAtLeast(0)
         }
 
+        private fun bindHeading(view: TextView, line: Line) {
+            val folder = line.folder
+            view.text = if (folder == null) line.title else SpannableStringBuilder(line.title).apply {
+                val start = length
+                append("  ${folder.count}  ›")
+                setSpan(ForegroundColorSpan(0xB3FFFFFF.toInt()), start, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+            view.setCompoundDrawablesRelativeWithIntrinsicBounds(0, 0, if (folder != null && isPinned(folder.path)) R.drawable.ic_pin else 0, 0)
+            view.setBackgroundColor(if (folder != null && key(folder) in selected) 0xFF404040.toInt() else 0xE6000000.toInt())
+            view.setOnClickListener { if (folder != null) click(folder) }
+            view.setOnLongClickListener {
+                if (folder != null && !picking) toggle(folder)
+                true
+            }
+        }
+
         private inner class Row : LinearLayout(this@MainActivity) {
             private var line = Line(null)
             private val cells = List(COLUMNS) { i ->
                 Tile().apply {
-                    setOnClickListener { click(line.start + i) }
+                    setOnClickListener { click(entries[line.start + i]) }
                     setOnLongClickListener { longClick(line.start + i) }
                 }
             }
@@ -2605,23 +2643,25 @@ class MainActivity : Activity() {
             refresh()
         }
 
-        private fun click(position: Int) {
-            val item = item(position)
+        private fun click(item: Any) {
             when {
                 picking && item is Media -> if (pickMulti) togglePick(item) else finishPick(listOf(item))
-                mode != null -> key(item)?.let {
-                    if (!selected.remove(it)) selected.add(it)
-                    update()
-                }
+                mode != null -> toggle(item)
                 item is Folder -> open(item)
-                item is Media -> view(position)
+                item is Media -> view(item)
             }
+        }
+
+        private fun toggle(item: Any) {
+            val key = key(item) ?: return
+            if (!selected.remove(key)) selected.add(key)
+            update()
         }
 
         private fun longClick(position: Int): Boolean {
             val item = item(position)
             if (picking) {
-                if (item is Media) view(position)
+                if (item is Media) view(item)
                 return true
             }
             val key = key(item) ?: return true
@@ -2634,8 +2674,15 @@ class MainActivity : Activity() {
             return true
         }
 
-        private fun view(position: Int) =
-            push(Screen(Viewer(this@MainActivity, source!!, position - tiles.size), hidden = stack.last().hidden))
+        private fun view(media: Media) {
+            val shown = source ?: groups.first { media in it.media }.let { group ->
+                folderSource(group.path, group.media.map { it.id }).apply {
+                    items += group.media
+                    more = false
+                }
+            }
+            push(Screen(Viewer(this@MainActivity, shown, shown.items.indexOf(media)), hidden = stack.last().hidden))
+        }
 
         /** Keeps the month at the top of the screen in view until the next one pushes it out. */
         override fun dispatchDraw(canvas: Canvas) {
@@ -2742,8 +2789,8 @@ class MainActivity : Activity() {
 
         private fun toggleSelectAllLoaded() {
             val allKeys = ArrayList<Any>()
-            for (f in tiles) key(f)?.let { allKeys += it }
-            source?.items?.forEach { allKeys += it.id }
+            // A selected folder already covers the media listed under it.
+            for (item in if (own != null && !complete) tiles else entries) key(item)?.let { allKeys += it }
             if (allKeys.isEmpty()) return
             if (selected.size >= allKeys.size && allKeys.all { it in selected }) {
                 selected.clear()
@@ -2753,11 +2800,11 @@ class MainActivity : Activity() {
             update()
         }
 
-        private fun chosenMedia() = source?.items.orEmpty().filter { it.id in selected }
+        private fun chosenMedia() = entries.filterIsInstance<Media>().filter { it.id in selected }
 
         private fun chosenFolders() = tiles.filter { key(it) in selected }
 
-        fun item(position: Int): Any = tiles.getOrNull(position) ?: source!!.items[position - tiles.size]
+        fun item(position: Int): Any = entries[position]
 
         fun refresh() {
             tiles = folderTiles()
@@ -2766,16 +2813,21 @@ class MainActivity : Activity() {
             tilesAdapter.notifyDataSetChanged()
         }
 
+        private fun tileLines(from: Int, to: Int) {
+            for (start in from until to step COLUMNS) lines += Line(null, start, min(COLUMNS, to - start))
+        }
+
         private fun layoutLines() {
             lines.clear()
+            entries.clear()
+            if (own != null) return layoutFolders(own.invoke())
             val found = ArrayList<Section>()
-            fun rows(from: Int, to: Int) {
-                for (start in from until to step COLUMNS) lines += Line(null, start, min(COLUMNS, to - start))
-            }
             val items = source?.items.orEmpty()
+            entries.addAll(tiles)
+            entries.addAll(items)
             if (source?.dated == true) {
                 if (tiles.isNotEmpty()) found += Section("Folders", 0)
-                rows(0, tiles.size)
+                tileLines(0, tiles.size)
                 val zone = ZoneId.systemDefault()
                 var i = 0
                 while (i < items.size) {
@@ -2786,12 +2838,51 @@ class MainActivity : Activity() {
                     val title = monthFormat.format(month)
                     found += Section(title, lines.size)
                     lines += Line(title)
-                    rows(tiles.size + first, tiles.size + i)
+                    tileLines(tiles.size + first, tiles.size + i)
                 }
             } else {
-                rows(0, tiles.size + items.size)
+                tileLines(0, tiles.size + items.size)
             }
             months = found.toTypedArray()
+        }
+
+        private fun layoutFolders(path: String?) {
+            val tile = resources.displayMetrics.widthPixels / COLUMNS + dp(2)
+            val room = windowManager.currentWindowMetrics.bounds.height() - bars.top - bars.bottom - dp(8)
+            fun tilesHeight(count: Int) = (count + COLUMNS - 1) / COLUMNS * tile
+            fun groupHeight(count: Int) = dp(48) + tilesHeight(count)
+            val filled = tiles.filter { it.count > 0 && it !== hiddenEntry }.sortedBy { it.count }
+
+            /** The folders that fit open, smallest first, next to the tiles of the others and something [used] high. */
+            fun fitting(used: Int): Set<Folder> {
+                val fit = HashSet<Folder>()
+                var height = used
+                for (folder in filled) {
+                    height += groupHeight(folder.count)
+                    if (height + tilesHeight(tiles.size - fit.size - 1) > room) break
+                    fit += folder
+                }
+                return fit
+            }
+
+            val direct = if (path == null) emptyList() else rows.filter { it.path.equals(path, ignoreCase = true) }
+            var open = fitting(if (direct.isEmpty()) 0 else groupHeight(direct.size))
+            complete = path != null && filled.isNotEmpty() && open.size == filled.size && hiddenEntry !in tiles
+            if (!complete) open = fitting(0)
+
+            entries.addAll(tiles.filter { it !in open })
+            tileLines(0, entries.size)
+            val found = ArrayList<Group>()
+            fun group(path: String, folder: Folder?, media: List<Media>) {
+                lines += Line(Folder(path).name, folder = folder)
+                val start = entries.size
+                entries.addAll(media)
+                tileLines(start, entries.size)
+                found += Group(path, media)
+            }
+            if (complete && direct.isNotEmpty()) group(path!!, null, direct)
+            for (folder in tiles) if (folder in open) group(folder.path, folder, rows.filter { shows(folder.path, it) })
+            groups = found
         }
     }
 
