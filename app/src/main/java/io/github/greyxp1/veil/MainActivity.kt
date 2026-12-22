@@ -360,6 +360,7 @@ class MainActivity : Activity() {
 
     private fun start() {
         push(Screen(Home("All", ::mainFolders, ::visibleSource, start = 1, main = true), parent = ""))
+        Ops.io.execute { sweep(emptyList()) }
         reindex()
     }
 
@@ -573,6 +574,7 @@ class MainActivity : Activity() {
             .setPositiveButton("Delete") { _, _ ->
                 Ops.io.execute {
                     val ok = items.count { m -> runCatching { contentResolver.delete(m.uri, null, null) > 0 }.getOrDefault(false) }
+                    sweep(items.map { it.path })
                     runOnUiThread {
                         if (ok < items.size) toast("Couldn't delete some files")
                         reload()
@@ -607,6 +609,12 @@ class MainActivity : Activity() {
             .putString(KEY_PINNED, pinned.joinToString("\n"))
             .apply()
         for (screen in stack) (screen.view as? Home)?.updateSource()
+    }
+
+    /** Removes folders that lost their last file, now or once the trashed files in them are gone. */
+    private fun sweep(paths: Collection<String>) {
+        val waiting = (parsePaths(prefs.getString(KEY_EMPTIED, null)) + paths).distinct().filter { removeEmptyFolder(storage, it) }
+        prefs.edit().putString(KEY_EMPTIED, waiting.joinToString("\n")).apply()
     }
 
     private fun createFolder(parent: String) {
@@ -652,6 +660,16 @@ class MainActivity : Activity() {
         if (!picking) {
             runCatching { index.addEmptyFolders(storage, loaded) }.onFailure { Log.w("Veil", "Listing folders failed", it) }
             show(index)
+            runOnUiThread { closeRemoved() }
+        }
+    }
+
+    /** Leaves folders that no longer exist. */
+    private fun closeRemoved() {
+        while (!isDestroyed) {
+            val folder = stack.lastOrNull()?.folder ?: return
+            if (folder.path.lowercase() in folders) return
+            pop()
         }
     }
 
@@ -1370,6 +1388,7 @@ class MainActivity : Activity() {
                 busy.update("Updating library…")
                 scanPaths(toScan)
             }
+            sweep(movedMap.map { it.first })
             busy.dismiss()
             runOnUiThread {
                 if (isDestroyed) return@runOnUiThread
@@ -1410,6 +1429,7 @@ class MainActivity : Activity() {
                 busy.update("Updating library…")
                 scanPaths(toScan)
             }
+            sweep(moved.map { it.first })
             busy.dismiss()
             runOnUiThread {
                 if (isDestroyed) return@runOnUiThread
@@ -1497,6 +1517,7 @@ class MainActivity : Activity() {
             }
             busy.update("Updating library…")
             scanPaths(if (pairs.size <= 20) scannedFiles else affectedDirs)
+            sweep(pairs.map { (from, _) -> File(from).parentFile!!.toRelativeString(storage) + "/" })
             busy.dismiss()
             runOnUiThread { if (!isDestroyed) reload() }
         }
@@ -1547,6 +1568,7 @@ class MainActivity : Activity() {
                     scanPaths(affectedDirs)
                 }
             }
+            sweep(items.map { it.path })
             busy.dismiss()
             runOnUiThread {
                 if (isDestroyed) return@runOnUiThread
@@ -1560,6 +1582,7 @@ class MainActivity : Activity() {
                                 for ((uri, oldPath) in movedUris) {
                                     runCatching { contentResolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.RELATIVE_PATH, oldPath) }, null, null) }
                                 }
+                                sweep(listOf(path))
                                 runOnUiThread { if (!isDestroyed) reload() }
                             }
                         },
@@ -1569,6 +1592,7 @@ class MainActivity : Activity() {
                                 for ((uri, _) in movedUris) {
                                     runCatching { contentResolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.RELATIVE_PATH, path) }, null, null) }
                                 }
+                                sweep(movedUris.map { it.second })
                                 runOnUiThread { if (!isDestroyed) reload() }
                             }
                         },
@@ -1581,7 +1605,7 @@ class MainActivity : Activity() {
 
     /**
      * Moves media and everything inside folders to the trash, then removes the folders once empty. Trashed files
-     * stay in their folder until restored or expired, so a folder holding only those stays on disk out of view.
+     * stay in their folder until restored or deleted, so a folder holding only those stays on disk out of view until then.
      */
     private fun delete(media: List<Media>, chosen: List<Folder>, onDone: (() -> Unit)? = null) {
         val ids = media.mapTo(HashSet()) { it.id }
@@ -1597,6 +1621,8 @@ class MainActivity : Activity() {
                     if (ok) trashedUris += m.uri
                 }
                 val kept = chosen.filter { prune(File(storage, it.path)) }
+                val emptied = items.map { it.path } + chosen.map { it.path }
+                sweep(emptied)
                 runOnUiThread {
                     if (trashedUris.isNotEmpty()) {
                         val restore = {
@@ -1610,6 +1636,7 @@ class MainActivity : Activity() {
                             Ops.io.execute {
                                 val v = ContentValues().apply { put(MediaStore.MediaColumns.IS_TRASHED, 1) }
                                 for (u in trashedUris) runCatching { contentResolver.update(u, v, null, null) }
+                                sweep(emptied)
                                 runOnUiThread { if (!isDestroyed) reload() }
                             }
                         }

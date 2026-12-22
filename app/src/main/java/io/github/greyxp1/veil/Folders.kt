@@ -16,6 +16,9 @@ const val PREFS = "veil"
 const val KEY_HIDDEN = "hidden"
 const val KEY_PINNED = "pinned"
 
+// Emptied folders that wait for the trashed files in them to be restored or deleted.
+const val KEY_EMPTIED = "emptied"
+
 // When hidden folders lock again, in wall clock milliseconds. Veil keeps it 5 minutes past its last time in the foreground.
 const val KEY_UNLOCK = "unlock"
 const val UNLOCK_MS = 5 * 60_000L
@@ -145,6 +148,23 @@ fun MutableMap<String, Folder>.addEmptyFolders(root: File, rows: List<Media>) {
         }
     }
     walk(root, "")
+}
+
+/**
+ * Removes the folder at [path] if it's empty, then its parents while they're empty too, except standard and app
+ * folders. Returns whether only trashed files, which Android keeps in their folder, are left in the way.
+ */
+fun removeEmptyFolder(root: File, path: String): Boolean {
+    var folder = Folder(path)
+    while (folder.path.isNotEmpty() && folder.path.trimEnd('/') !in STANDARD && !folder.path.isUnder("Android/")) {
+        val dir = File(root, folder.path)
+        val names = dir.list()
+        if (names == null && dir.exists()) return false
+        if (!names.isNullOrEmpty()) return names.all { it.startsWith(".trashed-") }
+        if (names != null && !dir.delete()) return false
+        folder = Folder(folder.parent)
+    }
+    return false
 }
 
 fun List<Media>.byFile() = associateBy { (it.path + it.name).lowercase() }
