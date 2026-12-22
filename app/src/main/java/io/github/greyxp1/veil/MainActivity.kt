@@ -3,7 +3,9 @@ package io.github.greyxp1.veil
 import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.DatePickerDialog
 import android.app.KeyguardManager
+import android.app.TimePickerDialog
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.IntentFilter
@@ -24,7 +26,6 @@ import android.graphics.Color
 import android.graphics.Insets
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
-import android.media.ExifInterface
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Bundle
@@ -76,7 +77,9 @@ import android.widget.TextView
 import android.widget.Toast
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
+import androidx.exifinterface.media.ExifInterface
 import java.io.File
+import java.io.IOException
 import java.text.DateFormat
 import java.time.Instant
 import java.time.ZoneId
@@ -858,9 +861,11 @@ class MainActivity : Activity() {
         var camera: String? = null
         var lens: String? = null
         var location: String? = null
+        var description = ""
         if (!media.video) {
             runCatching {
-                contentResolver.openInputStream(media.uri)?.use { stream ->
+                val file = File(storage, media.path + displayName)
+                (if (media.id >= 0 && file.exists()) file.inputStream() else contentResolver.openInputStream(media.uri))?.use { stream ->
                     val exif = ExifInterface(stream)
                     if (width <= 0 || height <= 0) {
                         val ew = exif.getAttributeInt(ExifInterface.TAG_IMAGE_WIDTH, 0)
@@ -872,8 +877,9 @@ class MainActivity : Activity() {
                             height = if (rotated) ew else eh
                         }
                     }
-                    val make = exif.getAttribute(ExifInterface.TAG_MAKE)?.trim().orEmpty()
-                    val model = exif.getAttribute(ExifInterface.TAG_MODEL)?.trim().orEmpty()
+                    description = exif.text(ExifInterface.TAG_IMAGE_DESCRIPTION)
+                    val make = exif.text(ExifInterface.TAG_MAKE)
+                    val model = exif.text(ExifInterface.TAG_MODEL)
                     camera = when {
                         model.isNotEmpty() && make.isNotEmpty() && model.startsWith(make, ignoreCase = true) -> model
                         model.isNotEmpty() && make.isNotEmpty() -> "$make $model"
@@ -895,11 +901,7 @@ class MainActivity : Activity() {
                         parts += String.format(Locale.US, "%.1fmm", it)
                     }
                     if (parts.isNotEmpty()) lens = parts.joinToString("  ")
-                    val latLong = FloatArray(2)
-                    @Suppress("DEPRECATION")
-                    if (exif.getLatLong(latLong)) {
-                        location = String.format(Locale.US, "%.5f, %.5f", latLong[0], latLong[1])
-                    }
+                    location = exif.location()?.let { (lat, long) -> String.format(Locale.US, "%.5f, %.5f", lat, long) }
                 }
             }
         }
@@ -925,10 +927,137 @@ class MainActivity : Activity() {
         camera?.let { entries += "Camera" to it }
         lens?.let { entries += "Exposure" to it }
         location?.let { entries += "Location" to it }
+        if (description.isNotEmpty()) entries += "Description" to description
 
         runOnUiThread {
             if (isDestroyed || isFinishing) return@runOnUiThread
             onResult(entries)
+        }
+    }
+
+    fun canEditInfo(media: Media) = !picking && media.id >= 0
+
+    fun editInfo(media: Media) {
+        val file = File(storage, media.path + media.name)
+        runIo {
+            val old = runCatching { readMetadata(media, file) }.onFailure { Log.w("Veil", "Reading $file failed", it) }.getOrNull()
+            runOnUiThread {
+                if (isDestroyed || isFinishing) return@runOnUiThread
+                if (old == null) toast("Couldn't read the metadata") else showInfoEditor(media, file, old)
+            }
+        }
+    }
+
+    private fun showInfoEditor(media: Media, file: File, old: Metadata) {
+        val form = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+        }
+        fun field(label: String, value: String) = EditText(this).apply {
+            setText(value)
+            inputType = InputType.TYPE_CLASS_TEXT
+            form.addView(TextView(context).apply {
+                text = label
+                textSize = 12f
+                setPadding(dp(4), dp(8), 0, 0)
+            })
+            form.addView(this, LinearLayout.LayoutParams(-1, -2))
+        }
+        val zone = ZoneId.systemDefault()
+        var date = Instant.ofEpochMilli(old.date).atZone(zone)
+        var dateChanged = false
+        val extension = file.extension.let { if (it.isEmpty()) it else ".$it" }
+        val name = field("Name", old.name.removeSuffix(extension))
+        field("Date", "").apply {
+            isFocusable = false
+            fun update() = setText(DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date.from(date.toInstant())))
+            update()
+            setOnClickListener {
+                DatePickerDialog(context, { _, year, month, day ->
+                    TimePickerDialog(context, { _, hour, minute ->
+                        date = date.toLocalDateTime().withDayOfMonth(1).withYear(year).withMonth(month + 1).withDayOfMonth(day)
+                            .withHour(hour).withMinute(minute).atZone(zone)
+                        dateChanged = true
+                        update()
+                    }, date.hour, date.minute, android.text.format.DateFormat.is24HourFormat(context)).show()
+                }, date.year, date.monthValue - 1, date.dayOfMonth).show()
+            }
+        }
+        val coordinates = old.location?.let { (lat, long) -> String.format(Locale.US, "%.6f, %.6f", lat, long) }.orEmpty()
+        val exif = media.writableExif
+        val location = if (exif) field("Location", coordinates).apply { hint = "Latitude, longitude" } else null
+        val make = if (exif) field("Camera make", old.make) else null
+        val model = if (exif) field("Camera model", old.model) else null
+        val description = if (exif) field("Description", old.description) else null
+
+        /** Reads the form, or marks the first field that can't be saved. */
+        fun read(): Metadata? {
+            val stem = name.text.toString().trim()
+            val newName = stem + extension
+            if (stem.isEmpty() || stem.startsWith(".") || '/' in stem) {
+                name.error = "Enter a file name"
+                return null
+            }
+            if (!newName.equals(old.name, ignoreCase = true) && File(file.parentFile, newName).exists()) {
+                name.error = "Already used in this folder"
+                return null
+            }
+            val place = location?.text?.toString()?.trim().orEmpty()
+            val parts = place.split(',').mapNotNull { it.trim().toDoubleOrNull() }
+            if (place.isNotEmpty() && !(parts.size == 2 && parts[0] in -90.0..90.0 && parts[1] in -180.0..180.0)) {
+                location?.error = "Enter a latitude and longitude, such as 45.5, -73.6"
+                return null
+            }
+            for (input in listOfNotNull(make, model, description)) {
+                if (input.text.any { it.code > 127 }) {
+                    input.error = "EXIF only allows unaccented characters here"
+                    return null
+                }
+            }
+            return Metadata(
+                newName,
+                if (dateChanged) date.toInstant().toEpochMilli() else old.date,
+                if (place == coordinates) old.location else if (place.isEmpty()) null else parts[0] to parts[1],
+                make?.text?.toString()?.trim().orEmpty(),
+                model?.text?.toString()?.trim().orEmpty(),
+                description?.text?.toString()?.trim().orEmpty(),
+            )
+        }
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Edit metadata")
+            .setView(ScrollView(this).apply { addView(form) })
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Save", null)
+            .show()
+        // Set after showing, so an invalid field keeps the dialog open.
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val new = read() ?: return@setOnClickListener
+            dialog.dismiss()
+            if (new != old) saveInfo(media, file, old, new)
+        }
+    }
+
+    private fun saveInfo(media: Media, file: File, old: Metadata, new: Metadata) {
+        val busy = BusyProgress("Saving…")
+        Ops.io.execute {
+            val error = runCatching {
+                writeMetadata(media, file, cacheDir, old, new)
+                val target = File(file.parentFile, new.name)
+                if (new.name != old.name && !file.renameTo(target)) throw IOException("Couldn't rename $file")
+                scanPaths(listOf(file.absolutePath, target.absolutePath))
+                if (new.date != old.date) {
+                    val stored = queryMedia(contentResolver, "relative_path = ? AND _display_name = ?", arrayOf(media.path, new.name)).firstOrNull()?.date
+                    if (stored == null || stored / 1000 != new.date / 1000) throw IOException("MediaStore dates $target $stored")
+                }
+            }.onFailure { Log.w("Veil", "Saving metadata of $file failed", it) }.exceptionOrNull()
+            busy.dismiss()
+            runOnUiThread {
+                if (isDestroyed) return@runOnUiThread
+                if (error != null) toast("Couldn't save all of the metadata")
+                (stack.lastOrNull()?.view as? Viewer)?.reloadInfo()
+                reload()
+            }
         }
     }
 

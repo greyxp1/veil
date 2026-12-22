@@ -33,5 +33,7 @@ android {
 kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }
 
 dependencies {
+    // Unlike the platform class, it keeps lens tags when rewriting a file.
+    implementation("androidx.exifinterface:exifinterface:1.4.1")
     compileOnly("de.robv.android.xposed:api:82")
 }

@@ -153,6 +153,15 @@ class Viewer(private val activity: MainActivity, val source: Source, private var
                 (22 * dp).toInt(), (4 * dp).toInt(),
                 (22 * dp).toInt(), activity.bottomInset + (24 * dp).toInt(),
             )
+            if (!source.trashedOnly && activity.canEditInfo(item)) {
+                infoContent.addView(TextView(activity).apply {
+                    text = "Edit metadata"
+                    textSize = 15f
+                    setTextColor(activity.getColor(android.R.color.system_accent1_200))
+                    setPadding(0, (10 * dp).toInt(), 0, (10 * dp).toInt())
+                    setOnClickListener { media?.let(activity::editInfo) }
+                })
+            }
             for ((k, v) in entries) {
                 infoContent.addView(TextView(activity).apply {
                     text = k
@@ -168,6 +177,11 @@ class Viewer(private val activity: MainActivity, val source: Source, private var
                 })
             }
         }
+    }
+
+    fun reloadInfo() {
+        loadedInfoId = null
+        if (infoOpen) ensureInfoLoaded()
     }
 
     private fun setPanelOffset(value: Float) {
