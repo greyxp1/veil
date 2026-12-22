@@ -24,6 +24,8 @@ import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Insets
+import android.graphics.Paint
+import android.graphics.Point
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.media.MediaScannerConnection
@@ -48,6 +50,7 @@ import android.util.Log
 import android.util.LruCache
 import android.util.Size
 import android.view.ActionMode
+import android.view.DragEvent
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.Menu
@@ -2422,6 +2425,11 @@ class MainActivity : Activity() {
             labels[i].alpha = if (only != null) 1f else 1 - 0.5f * abs(distance)
         }
 
+        /** Whether there's a page to the right for 1, or to the left for -1. */
+        fun canTurn(direction: Int) = only == null && page + direction in pages.indices
+
+        fun turn(direction: Int) = settle(page + direction)
+
         private fun settle(target: Int) {
             if (target != page) {
                 grid.mode?.finish()
@@ -2497,6 +2505,158 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * Moves [media] or [folders] by dragging them onto a folder. Holding over a folder opens it, holding at a side of
+     * the screen turns the page or goes back, and the list scrolls near its top and bottom.
+     */
+    private inner class Drag(private val media: List<Media>, private val folders: List<Folder>) : View.OnDragListener {
+        private val origin = stack.last()
+        private var x = Float.NaN
+        private var y = 0f
+        private var startX = 0f
+        private var startY = 0f
+        private var moved = false
+
+        // Edges only count after leaving them, so a drag can start there and doesn't turn several pages at once.
+        private var edgesReady = false
+        private var target: String? = null
+        private var held: Any? = null
+        private var lit: Grid? = null
+
+        private val hold = Runnable {
+            when (val spot = held) {
+                is Folder -> open(spot)
+                is Int -> (stack.last().view as? Home)?.takeIf { it.canTurn(spot) }?.turn(spot) ?: pop()
+            }
+            edgesReady = false
+            // Letting go as a folder opens drops into it.
+            val opened = (held as? Folder)?.path
+            held = null
+            aim(opened?.takeIf { accepts(it, direct = true) })
+            mainHandler.postDelayed(settled, 300)
+        }
+        private val settled = Runnable { update() }
+        private val scroll = object : Runnable {
+            override fun run() {
+                val grid = activeGrid() ?: return
+                val edge = dp(72)
+                val top = y - top(grid)
+                when {
+                    top < grid.paddingTop + edge -> grid.scrollListBy(-dp(10))
+                    top > grid.height - grid.paddingBottom - edge -> grid.scrollListBy(dp(10))
+                    else -> return
+                }
+                update()
+            }
+        }
+
+        fun start(view: View) {
+            holder.setOnDragListener(this)
+            if (!holder.startDragAndDrop(null, Shadow(view, media.size + folders.size), null, 0)) holder.setOnDragListener(null)
+        }
+
+        override fun onDrag(v: View, event: DragEvent): Boolean {
+            when (event.action) {
+                DragEvent.ACTION_DRAG_LOCATION -> {
+                    if (x.isNaN()) {
+                        startX = event.x
+                        startY = event.y
+                    }
+                    x = event.x
+                    y = event.y
+                    if (abs(x - startX) + abs(y - startY) > dp(24)) moved = true
+                    if (moved) update()
+                }
+                DragEvent.ACTION_DRAG_EXITED -> stop()
+                DragEvent.ACTION_DROP -> {
+                    val path = target
+                    stop()
+                    if (path != null) {
+                        for (screen in stack) activeGrid(screen.view)?.mode?.finish()
+                        if (folders.isEmpty()) move(media, path) else moveFolders(folders, path)
+                    }
+                }
+                DragEvent.ACTION_DRAG_ENDED -> {
+                    stop()
+                    holder.setOnDragListener(null)
+                }
+            }
+            return true
+        }
+
+        private fun top(grid: Grid) = IntArray(2).also(grid::getLocationInWindow)[1] - IntArray(2).also(holder::getLocationInWindow)[1]
+
+        private fun update() {
+            val grid = activeGrid() ?: return stop()
+            val side = if (x < dp(24)) -1 else if (x > holder.width - dp(24)) 1 else 0
+            if (side == 0) edgesReady = true
+            val turns = side != 0 && edgesReady &&
+                ((stack.last().view as? Home)?.canTurn(side) == true || side < 0 && stack.size > 1)
+            val over = if (turns) null else grid.folderAt(x, y - top(grid))
+            val folder = over?.second?.takeIf { f -> folders.none { f.path.isUnder(it.path) } }
+
+            val spot: Any? = if (turns) side else folder
+            if (spot != held) {
+                mainHandler.removeCallbacks(hold)
+                held = spot
+                if (spot != null) mainHandler.postDelayed(hold, 800)
+            }
+            // Dropping between photos only means the open folder after going there.
+            val path = over?.first ?: stack.last().folder?.path?.takeIf { !turns && stack.last() !== origin }
+            aim(path?.takeIf { accepts(it, direct = over == null || folder != null) }, grid)
+            holder.removeCallbacks(scroll)
+            holder.postOnAnimation(scroll)
+        }
+
+        /** Whether dropping into [path] would move anything. Photos listed under a folder already count as in it unless [direct]. */
+        private fun accepts(path: String, direct: Boolean) = if (folders.isEmpty()) {
+            media.any { if (direct) !it.path.equals(path, ignoreCase = true) else !it.path.isUnder(path) }
+        } else {
+            folders.none { path.isUnder(it.path) || path.equals(it.parent, ignoreCase = true) }
+        }
+
+        private fun aim(path: String?, grid: Grid? = null) {
+            target = path
+            if (lit !== grid) lit?.dropPath = null
+            lit = grid
+            grid?.dropPath = path
+        }
+
+        private fun stop() {
+            mainHandler.removeCallbacks(hold)
+            mainHandler.removeCallbacks(settled)
+            holder.removeCallbacks(scroll)
+            held = null
+            target = null
+            lit?.dropPath = null
+        }
+    }
+
+    /** The tile a drag started on, above the finger, with the number of dragged items. */
+    private inner class Shadow(view: View, private val count: Int) : View.DragShadowBuilder(view) {
+        override fun onProvideShadowMetrics(size: Point, touch: Point) {
+            super.onProvideShadowMetrics(size, touch)
+            touch.set(size.x / 2, size.y * 3 / 4)
+        }
+
+        override fun onDrawShadow(canvas: Canvas) {
+            super.onDrawShadow(canvas)
+            if (count < 2) return
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = getColor(android.R.color.system_accent1_200)
+                textSize = dp(14).toFloat()
+                textAlign = Paint.Align.CENTER
+                typeface = Typeface.DEFAULT_BOLD
+            }
+            val radius = dp(16).toFloat()
+            val x = view.width - radius - dp(4)
+            val y = radius + dp(4)
+            canvas.drawCircle(x, y, radius, paint)
+            paint.color = Color.BLACK
+            canvas.drawText(count.toString(), x, y - (paint.ascent() + paint.descent()) / 2, paint)
+        }
+    }
+
     /** A line of a [Grid], either the [title] of a month or [folder] or a row of [count] tiles from [start]. */
     private class Line(val title: String?, val start: Int = 0, val count: Int = 0, val folder: Folder? = null)
 
@@ -2510,7 +2670,8 @@ class MainActivity : Activity() {
 
     /**
      * Folder tiles followed by the media of a [Source], under a heading per month when they're sorted by date. Long
-     * press selects a tile, and dragging on extends the selection over the range from it, scrolling near the edges.
+     * press selects a tile, dragging on from there selects a range, and long pressing a selected tile picks up
+     * the selection. Swiping sideways while selecting covers a range too.
      * With [own], the smallest folders list their media under a heading instead, as far as that fits on the screen, and
      * the media directly in the folder at that path comes first if everything does.
      */
@@ -2537,7 +2698,18 @@ class MainActivity : Activity() {
             private set
         private val selected = LinkedHashSet<Any>()
         var mode: ActionMode? = null
+
+        /** The folder that a drag would drop into. */
+        var dropPath: String? = null
+            set(value) {
+                if (field == value) return
+                field = value
+                tilesAdapter.notifyDataSetChanged()
+            }
         private var anchor = -1
+
+        // The current touch selected a tile with a long press.
+        private var pressed = false
         private var adding = true
         private var base: Set<Any> = emptySet()
         private var touchX = 0f
@@ -2574,12 +2746,9 @@ class MainActivity : Activity() {
                 setSpan(ForegroundColorSpan(0xB3FFFFFF.toInt()), start, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             }
             view.setCompoundDrawablesRelativeWithIntrinsicBounds(0, 0, if (folder != null && isPinned(folder.path)) R.drawable.ic_pin else 0, 0)
-            view.setBackgroundColor(if (folder != null && key(folder) in selected) 0xFF404040.toInt() else 0xE6000000.toInt())
+            view.setBackgroundColor(if (folder != null && (folder.path == dropPath || key(folder) in selected)) 0xFF404040.toInt() else 0xE6000000.toInt())
             view.setOnClickListener { if (folder != null) click(folder) }
-            view.setOnLongClickListener {
-                if (folder != null && !picking) toggle(folder)
-                true
-            }
+            view.setOnLongClickListener { folder == null || longClick(it, folder) }
         }
 
         private inner class Row : LinearLayout(this@MainActivity) {
@@ -2587,7 +2756,7 @@ class MainActivity : Activity() {
             private val cells = List(COLUMNS) { i ->
                 Tile().apply {
                     setOnClickListener { click(entries[line.start + i]) }
-                    setOnLongClickListener { longClick(line.start + i) }
+                    setOnLongClickListener { longClick(it, entries[line.start + i]) }
                 }
             }
 
@@ -2603,7 +2772,7 @@ class MainActivity : Activity() {
                     cell.visibility = if (i < line.count) VISIBLE else INVISIBLE
                     if (i >= line.count) return@forEachIndexed
                     when (val item = item(line.start + i)) {
-                        is Folder -> cell.bind(item.cover, label(item, item.name.lowercase() in ambiguous), !picking && key(item) in selected, isPinned(item.path))
+                        is Folder -> cell.bind(item.cover, label(item, item.name.lowercase() in ambiguous), item.path == dropPath || !picking && key(item) in selected, isPinned(item.path))
                         is Media -> cell.bind(item, null, if (picking) item.id in picked else item.id in selected)
                     }
                 }
@@ -2724,21 +2893,35 @@ class MainActivity : Activity() {
             update()
         }
 
-        private fun longClick(position: Int): Boolean {
-            val item = item(position)
+        private fun longClick(view: View, item: Any): Boolean {
             if (picking) {
                 if (item is Media) view(item)
                 return true
             }
-            val key = key(item) ?: return true
-            if (!selected.remove(key)) selected.add(key)
-            anchor = position
-            adding = key in selected
-            base = HashSet(selected)
-            parent.requestDisallowInterceptTouchEvent(true)
+            // Only what was already selected can be moved, so selecting never turns into a move.
+            if (!selected.add(key(item) ?: return true)) {
+                val media = chosenMedia()
+                val folders = chosenFolders()
+                if (source?.trashedOnly != true && media.isEmpty() != folders.isEmpty()) Drag(media, folders).start(view)
+                return true
+            }
+            pressed = true
             update()
             return true
         }
+
+        /** The folder at a point while dragging: its path, and the folder itself on its tile or heading. */
+        fun folderAt(x: Float, y: Float): Pair<String, Folder?>? {
+            val line = if (y < paddingTop) null else lines.getOrNull(pointToPosition(x.toInt(), y.toInt()))
+            if (line == null || line.title != null) return line?.folder?.let { it.path to it }
+            return when (val item = entries.getOrNull(line.start + column(x)).takeIf { column(x) < line.count }) {
+                hiddenEntry -> null
+                is Folder -> item.path to item
+                else -> groups.find { item in it.media }?.let { it.path to null }
+            }
+        }
+
+        private fun column(x: Float) = (x * COLUMNS / width).toInt()
 
         private fun view(media: Media) {
             val shown = source ?: groups.first { media in it.media }.let { group ->
@@ -2768,15 +2951,36 @@ class MainActivity : Activity() {
             canvas.restore()
         }
 
-        // Takes a drag selection over from the tile it started on.
         override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
-            if (anchor < 0) return super.onInterceptTouchEvent(ev)
-            if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) anchor = -1
-            return anchor >= 0
+            if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+                touchX = ev.x
+                touchY = ev.y
+                pressed = false
+            }
+            return startRange(ev) || super.onInterceptTouchEvent(ev)
+        }
+
+        /** Dragging on from a long press selects a range, and so does swiping sideways while selecting. */
+        private fun startRange(ev: MotionEvent): Boolean {
+            if (mode == null || ev.actionMasked != MotionEvent.ACTION_MOVE) return false
+            val dx = abs(ev.x - touchX)
+            val dy = abs(ev.y - touchY)
+            if (max(dx, dy) <= ViewConfiguration.get(context).scaledTouchSlop || !pressed && dx <= dy) return false
+            anchor = positionAt(touchX, touchY)
+            if (anchor < 0) return false
+            adding = pressed || key(entries[anchor]) !in selected
+            base = HashSet(selected)
+            return true
+        }
+
+        private fun positionAt(x: Float, y: Float): Int {
+            val line = lines.getOrNull(pointToPosition(x.toInt(), y.toInt()))
+            return if (line == null || line.title != null) -1 else line.start + column(x).coerceIn(0, line.count - 1)
         }
 
         override fun onTouchEvent(ev: MotionEvent): Boolean {
-            if (anchor < 0) return super.onTouchEvent(ev)
+            // Selecting a tile lays the list out again, which takes the touch from the tile and sends the rest of it here.
+            if (anchor < 0 && !(pressed && startRange(ev))) return super.onTouchEvent(ev)
             touchX = ev.x
             touchY = ev.y
             when (ev.actionMasked) {
@@ -2796,9 +3000,8 @@ class MainActivity : Activity() {
         }
 
         private fun extend() {
-            val line = lines.getOrNull(pointToPosition(touchX.toInt(), touchY.toInt())) ?: return
-            if (line.title != null || anchor < 0) return
-            val position = line.start + (touchX * COLUMNS / width).toInt().coerceIn(0, line.count - 1)
+            val position = positionAt(touchX, touchY)
+            if (position < 0 || anchor < 0) return
             selected.clear()
             selected.addAll(base)
             for (p in min(anchor, position)..max(anchor, position)) {
