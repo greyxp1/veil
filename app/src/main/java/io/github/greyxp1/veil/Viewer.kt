@@ -228,7 +228,7 @@ class Viewer(private val activity: MainActivity, val source: Source, private var
         refresh()
     }
 
-    /** Rebinds the pages after the source loaded more items or changed. */
+    /** Rebinds the pages after the source changed. */
     fun refresh() {
         if (source.items.isEmpty()) return
         val prevId = current.media?.id
@@ -262,7 +262,6 @@ class Viewer(private val activity: MainActivity, val source: Source, private var
             current.scaleX = 1f
             current.scaleY = 1f
         }
-        if (index >= source.items.size - 5) activity.loadMore(source)
     }
 
     /** Plays a quick shrink-and-fade on the current item when deleting or moving it out of the viewer. */

@@ -13,7 +13,7 @@ The module hooks MediaProvider (`com.google.android.providers.media.module`) and
 
 ## Gallery
 
-Veil opens on its folders. All shows everything outside hidden folders, newest first. Pinned folders come next in pin order, then the rest by their newest item, and hidden folders sit behind the Hidden entry at the end, with pinned ones at its top. Every folder with photos of its own gets a tile, and opening one also shows its subfolders. Empty folders show too, except Android's standard ones, and New folder creates one in the folder you're in.
+Veil opens on its folders, and swiping right or tapping All shows everything outside hidden folders, newest first. Pinned folders come first in pin order, then the rest by their newest item, and hidden folders sit behind the Hidden entry at the end, with pinned ones at its top. Opening a folder shows every photo in it and its subfolders, and swiping left lists the subfolders. Empty folders show too, except Android's standard ones, and New folder creates one in the folder you're in. Photos are grouped by month, and dragging the scrollbar shows the month you're passing.
 
 Long press a tile to select it, and keep dragging to select a range. Selected photos can be shared, moved to another folder or deleted. A single selected folder can be hidden, pinned or moved in the pin order, and selected folders can be deleted, which moves everything in them to the trash and removes the folders once nothing else is left in them. Deleted items stay restorable from Android's trash for 30 days. The viewer has the same actions for its photo and hands Edit to the system editor. Veil can also open images and videos from other apps.
 

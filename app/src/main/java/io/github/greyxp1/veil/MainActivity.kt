@@ -1,11 +1,14 @@
 package io.github.greyxp1.veil
 
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.AlertDialog
 import android.app.KeyguardManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.IntentFilter
+import android.graphics.Canvas
+import android.graphics.Typeface
 import android.hardware.biometrics.BiometricManager
 import android.hardware.biometrics.BiometricPrompt
 import android.content.ActivityNotFoundException
@@ -35,6 +38,7 @@ import android.text.Editable
 import android.text.InputType
 import android.text.SpannableStringBuilder
 import android.text.Spanned
+import android.text.TextUtils
 import android.text.TextWatcher
 import android.text.format.Formatter
 import android.text.style.ForegroundColorSpan
@@ -48,23 +52,25 @@ import android.view.KeyEvent
 import android.view.Menu
 import android.view.MenuItem
 import android.view.MotionEvent
+import android.view.VelocityTracker
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.animation.DecelerateInterpolator
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
-import android.widget.AbsListView
 import android.widget.ArrayAdapter
 import android.widget.BaseAdapter
 import android.widget.EditText
 import android.widget.FrameLayout
-import android.widget.GridView
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ListView
 import android.widget.ProgressBar
 import android.widget.ScrollView
+import android.widget.SectionIndexer
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
@@ -72,6 +78,9 @@ import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import java.io.File
 import java.text.DateFormat
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
@@ -81,8 +90,10 @@ import java.util.concurrent.LinkedBlockingDeque
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 private const val PAGE = 120
 private const val COLUMNS = 4
@@ -112,27 +123,29 @@ private const val PICK_TOGGLE = 23
 private const val VIDEO_SAVE = 24
 private const val VIDEO_REPLACE = 25
 
-/** Media rows matching a selection, loaded a page at a time, or the rows for fixed [ids] in their order. */
+/** Media rows matching a selection, loaded as a first page and then the rest, or the rows for fixed [ids] in their order. */
 class Source(
     private val selection: String,
-    private val args: Array<String>? = null,
+    val args: Array<String>? = null,
     private val ids: List<Long>? = null,
     val trashedOnly: Boolean = false,
 ) {
     val items = ArrayList<Media>()
+    /** Whether [items] run newest first rather than in the order of [ids]. */
+    val dated get() = ids == null
     var more = true
     var loading = false
     var generation = 0
 
-    fun fetch(resolver: ContentResolver, offset: Int, limit: Int): List<Media> {
-        if (ids == null) return queryMedia(resolver, selection, args, offset, limit, trashedOnly)
+    fun fetch(resolver: ContentResolver, limit: Int): List<Media> {
+        if (ids == null) return queryMedia(resolver, selection, args, limit, trashedOnly)
         if (ids.isEmpty()) return emptyList()
         val order = ids.withIndex().associate { it.value to it.index }
         return queryMedia(resolver, "$selection AND _id IN (${ids.joinToString(",")})", args, trashedOnly = trashedOnly)
             .sortedBy { order[it.id] }
     }
 
-    fun fetchAll(resolver: ContentResolver): List<Media> = fetch(resolver, 0, 0)
+    fun fetchAll(resolver: ContentResolver): List<Media> = fetch(resolver, 0)
 
     fun finished(page: List<Media>, limit: Int) {
         loading = false
@@ -188,7 +201,6 @@ class MainActivity : Activity() {
     private val pinned = ArrayList<String>()
     private var rows: List<Media> = emptyList()
     private var folders: MutableMap<String, Folder> = LinkedHashMap()
-    private val allEntry = Folder("")
     private val hiddenEntry = Folder("")
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -202,7 +214,6 @@ class MainActivity : Activity() {
         }
     }
     private val stack = ArrayList<Screen>()
-    private var all: Grid? = null
     private var viewing = false
     private var picking = false
     private var pickMulti = false
@@ -233,9 +244,12 @@ class MainActivity : Activity() {
 
     private fun activeGrid(view: View? = stack.lastOrNull()?.view): Grid? = when (view) {
         is Grid -> view
+        is Home -> view.grid
         is SearchScreen -> view.grid
         else -> null
     }
+
+    private fun grids(view: View) = (view as? Home)?.pages ?: listOfNotNull(activeGrid(view))
 
     private fun hideKeyboard() {
         val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager ?: return
@@ -342,7 +356,7 @@ class MainActivity : Activity() {
         startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.fromParts("package", packageName, null)))
 
     private fun start() {
-        push(Screen(Grid({ mainFolders() }, null), parent = ""))
+        push(Screen(Home("All", ::mainFolders, ::visibleSource, start = 1, main = true), parent = ""))
         reindex()
     }
 
@@ -376,7 +390,7 @@ class MainActivity : Activity() {
             val id = uri.takeIf { it.authority == MediaStore.AUTHORITY && it.pathSegments.firstOrNull()?.startsWith("external") == true }
                 ?.let { runCatching { ContentUris.parseId(it) }.getOrNull() }
             var source = id?.takeIf { Environment.isExternalStorageManager() }?.let { Source(MEDIA, ids = listOf(it)) }
-            val items = source?.let { runCatching { it.fetch(contentResolver, 0, 1) }.getOrNull() }.orEmpty()
+            val items = source?.let { runCatching { it.fetch(contentResolver, 1) }.getOrNull() }.orEmpty()
             if (items.isEmpty()) {
                 val mime = intent.type ?: contentResolver.getType(uri).orEmpty()
                 source = Source("", ids = emptyList())
@@ -420,7 +434,6 @@ class MainActivity : Activity() {
             while (stack.size > first) {
                 val screen = stack.removeAt(stack.size - 1)
                 (screen.view as? Viewer)?.stop()
-                if (screen.view === all) all = null
             }
             if (stack.isEmpty()) return finish()
             show()
@@ -468,19 +481,26 @@ class MainActivity : Activity() {
         return pins + (list - pins.toSet()).sortedByDescending { it.cover?.date }
     }
 
-    /** Top-level visible folders (with pins first), All first and Hidden last. */
+    /** Top-level visible folders (with pins first), Hidden last. */
     private fun mainFolders(): List<Folder> {
-        val visible = rows.filter { !isHidden(it.path) }
-        allEntry.count = visible.size
-        allEntry.cover = visible.firstOrNull()
         val shown = folders.values.filter { !isHidden(it.path) && it.parent.isEmpty() }
         val hasHidden = folders.values.any { isHidden(it.path) }
-        return listOf(allEntry) + ordered(shown) + listOfNotNull(hiddenEntry.takeIf { hasHidden })
+        return ordered(shown) + listOfNotNull(hiddenEntry.takeIf { hasHidden })
     }
 
     private fun hiddenRoot() = folders.values
         .filter { isHidden(it.path) && (it.parent.isEmpty() || !isHidden(it.parent)) }
         .singleOrNull()
+
+    private fun hiddenSource() =
+        Source("$pickMediaFilter AND (${hidden.joinToString(" OR ") { "relative_path LIKE ? ESCAPE '\\'" }})", visibleArgs())
+
+    /** Everything in a folder and its subfolders, without the hidden ones of a visible folder. */
+    private fun folderSource(folder: Folder): Source {
+        val under = arrayOf(escapeLike(folder.path) + "%")
+        return if (isHidden(folder.path)) Source("$pickMediaFilter AND relative_path LIKE ? ESCAPE '\\'", under)
+        else Source("${visibleSelection()} AND relative_path LIKE ? ESCAPE '\\'", visibleArgs() + under)
+    }
 
     /** Direct hidden folders (subfolders of the single hidden root, with pins first). */
     private fun hiddenFolders(): List<Folder> {
@@ -516,16 +536,13 @@ class MainActivity : Activity() {
 
     private fun open(folder: Folder) {
         when {
-            folder === allEntry -> push(Screen(Grid({ emptyList() }, visibleSource()).also { all = it }, "All"))
             folder === hiddenEntry -> requireUnlock(force = true) {
-                val root = hiddenRoot()
-                val directSource = root?.let { Source("$pickMediaFilter AND relative_path LIKE ? ESCAPE '\\'", arrayOf(escapeLike(it.path))) }
-                push(Screen(Grid({ hiddenFolders() }, directSource), "Hidden", parent = root?.path, hidden = true))
+                push(Screen(Home("Hidden", ::hiddenFolders, ::hiddenSource), parent = hiddenRoot()?.path, hidden = true))
             }
             else -> {
                 val secret = isHidden(folder.path)
-                val grid = { Grid({ children(folder) }, Source("$pickMediaFilter AND relative_path LIKE ? ESCAPE '\\'", arrayOf(escapeLike(folder.path)))) }
-                val view = { push(Screen(grid(), folder.name, folder.path, folder, secret)) }
+                val home = { Home(folder.name, { children(folder) }, { folderSource(folder) }, start = if (folder.count > 0) 0 else 1) }
+                val view = { push(Screen(home(), parent = folder.path, folder = folder, hidden = secret)) }
                 if (secret && stack.none { it.hidden }) requireUnlock(force = true, action = view) else view()
             }
         }
@@ -577,12 +594,16 @@ class MainActivity : Activity() {
             UP -> pinned.add(pin - 1, pinned.removeAt(pin))
             DOWN -> pinned.add(pin + 1, pinned.removeAt(pin))
         }
+        saveFolders()
+        changed()
+    }
+
+    private fun saveFolders() {
         prefs.edit()
             .putString(KEY_HIDDEN, hidden.joinToString("\n"))
             .putString(KEY_PINNED, pinned.joinToString("\n"))
             .apply()
-        all?.source = visibleSource()
-        changed()
+        for (screen in stack) (screen.view as? Home)?.updateSource()
     }
 
     private fun createFolder(parent: String) {
@@ -631,18 +652,23 @@ class MainActivity : Activity() {
         }
     }
 
-    fun loadMore(source: Source) {
+    /** Loads the first page, then replaces it with the whole list, which the timeline has to cover. */
+    private fun loadMore(source: Source) {
         if (source.loading || !source.more) return
         source.loading = true
         val generation = source.generation
-        val offset = source.items.size
+        val limit = if (source.items.isEmpty()) PAGE else 0
         runIo {
-            val page = runCatching { source.fetch(contentResolver, offset, PAGE) }.getOrDefault(emptyList())
+            val page = runCatching { source.fetch(contentResolver, limit) }.getOrNull()
             runOnUiThread {
                 if (isDestroyed || generation != source.generation) return@runOnUiThread
-                source.items += page
-                source.finished(page, PAGE)
+                if (page != null) {
+                    source.items.clear()
+                    source.items += page
+                }
+                source.finished(page.orEmpty(), limit)
                 changed()
+                loadMore(source)
             }
         }
     }
@@ -651,22 +677,22 @@ class MainActivity : Activity() {
     private fun reload() {
         if (isDestroyed) return
         reindex()
-        for (source in stack.mapNotNull { activeGrid(it.view)?.source ?: (it.view as? Viewer)?.source }.distinct()) {
+        for (source in stack.flatMap { screen -> grids(screen.view).mapNotNull { it.source } + listOfNotNull((screen.view as? Viewer)?.source) }.distinct()) {
             val generation = ++source.generation
             val limit = max(source.items.size, PAGE)
             source.loading = true
             runIo {
-                val fresh = runCatching { source.fetch(contentResolver, 0, limit) }.getOrNull()
+                val fresh = runCatching { source.fetch(contentResolver, limit) }.getOrNull()
                 runOnUiThread {
                     if (isDestroyed || generation != source.generation) return@runOnUiThread
-                    val same = fresh != null && fresh.size == source.items.size &&
-                        fresh.indices.all { fresh[it].id == source.items[it].id }
+                    val same = fresh == source.items
                     if (fresh != null && !same) {
                         source.items.clear()
                         source.items += fresh
                     }
                     source.finished(fresh ?: source.items, limit)
                     if (!same) changed()
+                    loadMore(source)
                 }
             }
         }
@@ -674,7 +700,7 @@ class MainActivity : Activity() {
 
     private fun changed() {
         for (screen in stack.toList()) {
-            activeGrid(screen.view)?.refresh()
+            (screen.view as? Home)?.refresh() ?: activeGrid(screen.view)?.refresh()
             (screen.view as? SearchScreen)?.updateStatus()
             (screen.view as? Viewer)?.let { if (it.source.items.isEmpty()) pop() else it.refresh() }
         }
@@ -976,7 +1002,7 @@ class MainActivity : Activity() {
                 cornerRadius = dp(10).toFloat()
             }
         }
-        val list = android.widget.ListView(this).apply {
+        val list = ListView(this).apply {
             divider = null
             dividerHeight = 0
         }
@@ -987,7 +1013,7 @@ class MainActivity : Activity() {
             setTextColor(if (subtitle) 0xFFB0B0B0.toInt() else Color.WHITE)
             setPadding(dp(8), dp(12), dp(8), dp(12))
             isSingleLine = true
-            ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+            ellipsize = TextUtils.TruncateAt.MIDDLE
         }
         fun rebuild(text: String) {
             val q = text.trim()
@@ -1183,10 +1209,7 @@ class MainActivity : Activity() {
                 if (pinned[i].isUnder(oldPath)) pinned[i] = newPath + pinned[i].substring(oldPath.length)
             }
         }
-        prefs.edit()
-            .putString(KEY_HIDDEN, hidden.joinToString("\n"))
-            .putString(KEY_PINNED, pinned.joinToString("\n"))
-            .apply()
+        saveFolders()
     }
 
     private fun moveFolders(chosen: List<Folder>, targetParent: String, onDone: (() -> Unit)? = null) {
@@ -1520,7 +1543,6 @@ class MainActivity : Activity() {
         (top.view as? Viewer)?.stop()
         (top.view as? VideoEditor)?.stop()
         (top.view as? SearchScreen)?.cancel()
-        if (top.view === all) all = null
         if (top.hidden && stack.none { it.hidden }) {
             Lock.until = 0
             saveUnlock()
@@ -1585,7 +1607,10 @@ class MainActivity : Activity() {
             }
         }
         updatePickTitle(top)
+        val home = top.view as? Home
         actionBar!!.apply {
+            customView = home?.tabs
+            setDisplayShowCustomEnabled(home != null)
             setDisplayHomeAsUpEnabled(stack.size > 1)
             show()
         }
@@ -1657,7 +1682,8 @@ class MainActivity : Activity() {
         val view = stack.lastOrNull()?.view ?: return
         if (view is Viewer) return
         // In overlay mode the top inset already includes the action bar.
-        view.setPadding(0, bars.top, 0, bars.bottom + dp(8))
+        val padded = (view as? Home)?.pages ?: listOf(view)
+        padded.forEach { it.setPadding(0, bars.top, 0, bars.bottom + dp(8)) }
     }
 
     fun toggleChrome() {
@@ -1684,7 +1710,7 @@ class MainActivity : Activity() {
     override fun onCreateOptionsMenu(menu: Menu): Boolean {
         val top = stack.lastOrNull() ?: return true
         if (picking) {
-            when (val view = top.view) {
+            when (val view = (top.view as? Home)?.grid ?: top.view) {
                 is Viewer -> {
                     val m = view.media
                     if (m != null) {
@@ -1717,7 +1743,7 @@ class MainActivity : Activity() {
             }
             return true
         }
-        when (val view = top.view) {
+        when (val view = (top.view as? Home)?.grid ?: top.view) {
             is Viewer -> {
                 menu.add(0, SHARE, 0, "Share").setIcon(R.drawable.ic_share).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
                 menu.add(0, EDIT, 0, "Edit").setIcon(R.drawable.ic_edit).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
@@ -1736,7 +1762,7 @@ class MainActivity : Activity() {
                 if (view.source?.trashedOnly == true) {
                     menu.add(0, EMPTY_TRASH, 0, "Empty trash")
                 } else {
-                    if (top.parent != null) menu.add(0, NEW_FOLDER, 0, "New folder")
+                    if (top.parent != null && (top.folder != null || (top.view as Home).grid.source == null)) menu.add(0, NEW_FOLDER, 0, "New folder")
                     if (top.folder != null) {
                         menu.add(0, RENAME_FOLDER, 0, "Rename folder")
                         menu.add(0, MOVE_FOLDER, 0, "Move folder")
@@ -1991,7 +2017,6 @@ class MainActivity : Activity() {
         hiddenEntry -> "Hidden"
         else -> SpannableStringBuilder(
             when {
-                folder === allEntry -> "All"
                 ambiguous && folder.parent.isNotEmpty() -> folder.parent.trimEnd('/').substringAfterLast('/') + "/" + folder.name
                 else -> folder.name
             },
@@ -2004,10 +2029,158 @@ class MainActivity : Activity() {
     }
 
     /**
-     * Folder tiles followed by the media of a [Source]. Long press selects a tile, and dragging on extends the
-     * selection over the range from it, scrolling near the edges.
+     * The media of a folder and all its subfolders beside the list of those subfolders, switched by swiping or from
+     * [tabs]. Without subfolders only the media shows, except on the [main] screen.
      */
-    private inner class Grid(private val folderTiles: () -> List<Folder>, source: Source?) : GridView(this@MainActivity) {
+    private inner class Home(
+        title: String,
+        folderTiles: () -> List<Folder>,
+        private val media: () -> Source,
+        start: Int = 0,
+        private val main: Boolean = false,
+    ) : FrameLayout(this@MainActivity) {
+        val pages = listOf(Grid({ emptyList() }, media()), Grid(folderTiles, null))
+        private val single get() = !main && pages[1].tiles.isEmpty()
+        private var page = if (single) 0 else start
+        val grid get() = pages[page]
+        private val labels = listOf(title, "Folders").mapIndexed { i, name ->
+            TextView(context).apply {
+                text = name
+                textSize = 18f
+                setTextColor(Color.WHITE)
+                gravity = Gravity.CENTER
+                maxWidth = dp(160)
+                isSingleLine = true
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(dp(12), 0, dp(12), 0)
+                setOnClickListener { settle(i) }
+            }
+        }
+        val tabs = LinearLayout(context).apply { labels.forEach { addView(it, LinearLayout.LayoutParams(-2, -1)) } }
+
+        // The page at the left edge, fractional while swiping.
+        private var position = page.toFloat()
+        private var dragStart = 0f
+        private var downX = 0f
+        private var downY = 0f
+        private var settling: ValueAnimator? = null
+        private var velocity: VelocityTracker? = null
+        private val slop = ViewConfiguration.get(context).scaledTouchSlop
+        private val flingSpeed = dp(300)
+
+        init {
+            pages.forEach { addView(it) }
+            place()
+            showTabs()
+        }
+
+        private fun showTabs() {
+            labels[1].visibility = if (single) GONE else VISIBLE
+        }
+
+        fun refresh() {
+            pages.forEach { it.refresh() }
+            showTabs()
+            if (single && page == 1) settle(0)
+        }
+
+        /** Follows changes to which folders are hidden. */
+        fun updateSource() {
+            val fresh = media()
+            if (!pages[0].source?.args.contentEquals(fresh.args)) pages[0].source = fresh
+        }
+
+        private fun place() = pages.forEachIndexed { i, view ->
+            val distance = i - position
+            view.translationX = distance * width
+            view.visibility = if (abs(distance) < 1) VISIBLE else INVISIBLE
+            labels[i].alpha = 1 - 0.5f * abs(distance)
+        }
+
+        private fun settle(target: Int) {
+            if (target != page) {
+                grid.mode?.finish()
+                page = target
+                invalidateOptionsMenu()
+            }
+            settling?.cancel()
+            settling = ValueAnimator.ofFloat(position, target.toFloat()).apply {
+                duration = 220
+                interpolator = DecelerateInterpolator()
+                addUpdateListener {
+                    position = it.animatedValue as Float
+                    place()
+                }
+                start()
+            }
+        }
+
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) = place()
+
+        // Also makes the scrollbar wait for a drag, so taps on its handle reach the photo under it.
+        override fun shouldDelayChildPressedState() = true
+
+        override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+            if (ev.actionMasked == MotionEvent.ACTION_DOWN) velocity = VelocityTracker.obtain()
+            velocity?.addMovement(ev)
+            val handled = super.dispatchTouchEvent(ev)
+            if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) {
+                velocity?.recycle()
+                velocity = null
+            }
+            return handled
+        }
+
+        override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = ev.x
+                    downY = ev.y
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = ev.x - downX
+                    if (single || grid.mode != null || abs(dx) < slop || abs(dx) < abs(ev.y - downY) * 1.5f) return false
+                    settling?.cancel()
+                    downX = ev.x
+                    dragStart = position
+                    return true
+                }
+            }
+            return false
+        }
+
+        override fun onTouchEvent(ev: MotionEvent): Boolean {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_MOVE -> {
+                    position = (dragStart - (ev.x - downX) / width).coerceIn(0f, 1f)
+                    place()
+                }
+                MotionEvent.ACTION_UP -> {
+                    val speed = velocity?.run {
+                        computeCurrentVelocity(1000)
+                        xVelocity
+                    } ?: 0f
+                    settle(if (abs(speed) > flingSpeed) (if (speed < 0) 1 else 0) else position.roundToInt())
+                }
+                MotionEvent.ACTION_CANCEL -> settle(page)
+            }
+            return true
+        }
+    }
+
+    /** A line of a [Grid], either a month's [title] or a row of [count] tiles from [start]. */
+    private class Line(val title: String?, val start: Int = 0, val count: Int = 0)
+
+    /** The part of a [Grid] from [line] on, shown by name while dragging the scrollbar. */
+    private class Section(val name: String, val line: Int) {
+        override fun toString() = name
+    }
+
+    /**
+     * Folder tiles followed by the media of a [Source], under a heading per month when they're sorted by date. Long
+     * press selects a tile, and dragging on extends the selection over the range from it, scrolling near the edges.
+     */
+    private inner class Grid(private val folderTiles: () -> List<Folder>, source: Source?) : ListView(this@MainActivity) {
         var source = source
             set(value) {
                 field = value
@@ -2015,7 +2188,8 @@ class MainActivity : Activity() {
                 value?.let(::loadMore)
                 refresh()
             }
-        private var tiles: List<Folder> = emptyList()
+        var tiles: List<Folder> = emptyList()
+            private set
         private var ambiguous: Set<String> = emptySet()
         private val selected = LinkedHashSet<Any>()
         var mode: ActionMode? = null
@@ -2025,17 +2199,54 @@ class MainActivity : Activity() {
         private var touchX = 0f
         private var touchY = 0f
 
-        private val tilesAdapter = object : BaseAdapter() {
-            override fun getCount() = tiles.size + (this@Grid.source?.items?.size ?: 0)
-            override fun getItem(position: Int) = item(position)
+        private val lines = ArrayList<Line>()
+        private var months = emptyArray<Section>()
+        private val sticky = heading().apply { layoutParams = LayoutParams(-1, -2) }
+
+        private val tilesAdapter = object : BaseAdapter(), SectionIndexer {
+            override fun getCount() = lines.size
+            override fun getItem(position: Int) = lines[position]
             override fun getItemId(position: Int) = position.toLong()
+            override fun getViewTypeCount() = 2
+            override fun getItemViewType(position: Int) = if (lines[position].title == null) 0 else 1
+            override fun areAllItemsEnabled() = false
+            override fun isEnabled(position: Int) = false
             override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-                val tile = convertView as? Tile ?: Tile()
-                when (val item = item(position)) {
-                    is Folder -> tile.bind(item.cover, label(item, item.name.lowercase() in ambiguous), !picking && key(item) in selected, isPinned(item.path))
-                    is Media -> tile.bind(item, null, if (picking) item.id in picked else item.id in selected, false)
+                val line = lines[position]
+                if (line.title != null) return (convertView as? TextView ?: heading()).apply { text = line.title }
+                return (convertView as? Row ?: Row()).also { it.bind(line) }
+            }
+
+            override fun getSections(): Array<out Any> = months
+            override fun getPositionForSection(section: Int) = months.getOrNull(section)?.line ?: 0
+            override fun getSectionForPosition(position: Int) = months.indexOfLast { it.line <= position }.coerceAtLeast(0)
+        }
+
+        private inner class Row : LinearLayout(this@MainActivity) {
+            private var line = Line(null)
+            private val cells = List(COLUMNS) { i ->
+                Tile().apply {
+                    setOnClickListener { click(line.start + i) }
+                    setOnLongClickListener { longClick(line.start + i) }
                 }
-                return tile
+            }
+
+            init {
+                cells.forEachIndexed { i, cell ->
+                    addView(cell, LayoutParams(0, -2, 1f).apply { if (i > 0) leftMargin = dp(2) })
+                }
+            }
+
+            fun bind(line: Line) {
+                this.line = line
+                cells.forEachIndexed { i, cell ->
+                    cell.visibility = if (i < line.count) VISIBLE else INVISIBLE
+                    if (i >= line.count) return@forEachIndexed
+                    when (val item = item(line.start + i)) {
+                        is Folder -> cell.bind(item.cover, label(item, item.name.lowercase() in ambiguous), !picking && key(item) in selected, isPinned(item.path))
+                        is Media -> cell.bind(item, null, if (picking) item.id in picked else item.id in selected)
+                    }
+                }
             }
         }
 
@@ -2129,54 +2340,70 @@ class MainActivity : Activity() {
         }
 
         init {
-            numColumns = COLUMNS
-            stretchMode = STRETCH_COLUMN_WIDTH
-            horizontalSpacing = dp(2)
-            verticalSpacing = dp(2)
+            divider = null
+            dividerHeight = dp(2)
             clipToPadding = false
+            isFastScrollEnabled = true
             adapter = tilesAdapter
-            setOnItemClickListener { _, _, position, _ ->
-                val item = item(position)
-                if (picking) {
-                    when (item) {
-                        is Folder -> open(item)
-                        is Media -> if (pickMulti) togglePick(item) else finishPick(listOf(item))
-                    }
-                    return@setOnItemClickListener
-                }
-                when {
-                    mode != null -> key(item)?.let {
-                        if (!selected.remove(it)) selected.add(it)
-                        update()
-                    }
-                    item is Folder -> open(item)
-                    item is Media -> push(Screen(Viewer(this@MainActivity, this.source!!, position - tiles.size), hidden = stack.last().hidden))
-                }
-            }
-            setOnItemLongClickListener { _, _, position, _ ->
-                val item = item(position)
-                if (picking) {
-                    if (item is Media) {
-                        push(Screen(Viewer(this@MainActivity, this.source!!, position - tiles.size), hidden = stack.last().hidden))
-                    }
-                    return@setOnItemLongClickListener true
-                }
-                val key = key(item) ?: return@setOnItemLongClickListener true
-                if (!selected.remove(key)) selected.add(key)
-                anchor = position
-                adding = key in selected
-                base = HashSet(selected)
-                update()
-                true
-            }
-            setOnScrollListener(object : AbsListView.OnScrollListener {
-                override fun onScrollStateChanged(view: AbsListView, state: Int) {}
-                override fun onScroll(view: AbsListView, first: Int, visible: Int, total: Int) {
-                    if (first + visible >= total - COLUMNS * 8) this@Grid.source?.let(::loadMore)
-                }
-            })
             source?.let(::loadMore)
             refresh()
+        }
+
+        private fun click(position: Int) {
+            val item = item(position)
+            when {
+                picking && item is Media -> if (pickMulti) togglePick(item) else finishPick(listOf(item))
+                mode != null -> key(item)?.let {
+                    if (!selected.remove(it)) selected.add(it)
+                    update()
+                }
+                item is Folder -> open(item)
+                item is Media -> view(position)
+            }
+        }
+
+        private fun longClick(position: Int): Boolean {
+            val item = item(position)
+            if (picking) {
+                if (item is Media) view(position)
+                return true
+            }
+            val key = key(item) ?: return true
+            if (!selected.remove(key)) selected.add(key)
+            anchor = position
+            adding = key in selected
+            base = HashSet(selected)
+            parent.requestDisallowInterceptTouchEvent(true)
+            update()
+            return true
+        }
+
+        private fun view(position: Int) =
+            push(Screen(Viewer(this@MainActivity, source!!, position - tiles.size), hidden = stack.last().hidden))
+
+        /** Keeps the month at the top of the screen in view until the next one pushes it out. */
+        override fun dispatchDraw(canvas: Canvas) {
+            super.dispatchDraw(canvas)
+            val top = (childCount - 1 downTo 0).firstOrNull { getChildAt(it).top <= paddingTop } ?: return
+            val section = months.lastOrNull { it.line <= firstVisiblePosition + top } ?: return
+            if (lines[section.line].title == null) return
+            if (sticky.text != section.name || sticky.width != width) {
+                sticky.text = section.name
+                sticky.measure(MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY), MeasureSpec.UNSPECIFIED)
+                sticky.layout(0, 0, width, sticky.measuredHeight)
+            }
+            val next = (top + 1 until childCount).map(::getChildAt).firstOrNull { it is TextView }
+            canvas.save()
+            canvas.translate(0f, min(paddingTop, (next?.top ?: height) - sticky.height).toFloat())
+            sticky.draw(canvas)
+            canvas.restore()
+        }
+
+        // Takes a drag selection over from the tile it started on.
+        override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+            if (anchor < 0) return super.onInterceptTouchEvent(ev)
+            if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) anchor = -1
+            return anchor >= 0
         }
 
         override fun onTouchEvent(ev: MotionEvent): Boolean {
@@ -2200,8 +2427,9 @@ class MainActivity : Activity() {
         }
 
         private fun extend() {
-            val position = pointToPosition(touchX.toInt(), touchY.toInt())
-            if (position < 0 || anchor < 0) return
+            val line = lines.getOrNull(pointToPosition(touchX.toInt(), touchY.toInt())) ?: return
+            if (line.title != null || anchor < 0) return
+            val position = line.start + (touchX * COLUMNS / width).toInt().coerceIn(0, line.count - 1)
             selected.clear()
             selected.addAll(base)
             for (p in min(anchor, position)..max(anchor, position)) {
@@ -2227,7 +2455,7 @@ class MainActivity : Activity() {
 
         private fun key(item: Any): Any? = when (item) {
             is Media -> item.id
-            allEntry, hiddenEntry -> null
+            hiddenEntry -> null
             is Folder -> item.path.lowercase()
             else -> null
         }
@@ -2246,6 +2474,7 @@ class MainActivity : Activity() {
                             src.items += allItems
                             src.loading = false
                             src.more = false
+                            refresh()
                         }
                         toggleSelectAllLoaded()
                     }
@@ -2277,8 +2506,50 @@ class MainActivity : Activity() {
         fun refresh() {
             tiles = folderTiles()
             ambiguous = tiles.groupBy { it.name.lowercase() }.filterValues { it.size > 1 }.keys
+            layoutLines()
             tilesAdapter.notifyDataSetChanged()
         }
+
+        private fun layoutLines() {
+            lines.clear()
+            val found = ArrayList<Section>()
+            fun rows(from: Int, to: Int) {
+                for (start in from until to step COLUMNS) lines += Line(null, start, min(COLUMNS, to - start))
+            }
+            val items = source?.items.orEmpty()
+            if (source?.dated == true) {
+                if (tiles.isNotEmpty()) found += Section("Folders", 0)
+                rows(0, tiles.size)
+                val zone = ZoneId.systemDefault()
+                var i = 0
+                while (i < items.size) {
+                    val month = Instant.ofEpochMilli(items[i].date).atZone(zone).toLocalDate().withDayOfMonth(1).atStartOfDay(zone)
+                    val from = month.toInstant().toEpochMilli()
+                    val first = i
+                    while (i < items.size && items[i].date >= from) i++
+                    val title = monthFormat.format(month)
+                    found += Section(title, lines.size)
+                    lines += Line(title)
+                    rows(tiles.size + first, tiles.size + i)
+                }
+            } else {
+                rows(0, tiles.size + items.size)
+            }
+            months = found.toTypedArray()
+        }
+    }
+
+    private val monthFormat by lazy {
+        val locale = Locale.getDefault()
+        DateTimeFormatter.ofPattern(android.text.format.DateFormat.getBestDateTimePattern(locale, "LLLLyyyy"), locale)
+    }
+
+    private fun heading() = TextView(this).apply {
+        textSize = 16f
+        typeface = Typeface.DEFAULT_BOLD
+        setTextColor(Color.WHITE)
+        setBackgroundColor(0xE6000000.toInt())
+        setPadding(dp(12), dp(14), dp(12), dp(10))
     }
 
     private inner class Tile : FrameLayout(this@MainActivity) {
@@ -2304,6 +2575,7 @@ class MainActivity : Activity() {
             setPadding(dp(6), dp(6), dp(6), dp(6))
             visibility = GONE
         }
+        private val ripple = obtainStyledAttributes(intArrayOf(android.R.attr.selectableItemBackground)).run { getDrawable(0).also { recycle() } }
         private var media: Media? = null
         private var signal: CancellationSignal? = null
 
@@ -2322,7 +2594,7 @@ class MainActivity : Activity() {
             label.visibility = if (text == null) GONE else VISIBLE
             play.visibility = if (text == null && item?.video == true) VISIBLE else GONE
             pinBadge.visibility = if (text != null && pinnedTile) VISIBLE else GONE
-            foreground = if (checked) selection else null
+            foreground = if (checked) selection else ripple
             if (item?.uri == media?.uri) return
             media = item
             signal?.cancel()

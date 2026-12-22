@@ -39,7 +39,7 @@ class Folder(val path: String) {
 }
 
 /** A MediaStore row, or a file another app opened in Veil when [id] is negative. */
-class Media(
+data class Media(
     val id: Long,
     val path: String,
     val name: String,
@@ -76,7 +76,6 @@ fun queryMedia(
     resolver: ContentResolver,
     selection: String = MEDIA,
     args: Array<String>? = null,
-    offset: Int = 0,
     limit: Int = 0,
     trashedOnly: Boolean = false,
 ): List<Media> {
@@ -84,13 +83,12 @@ fun queryMedia(
     val query = Bundle().apply {
         putString(ContentResolver.QUERY_ARG_SQL_SELECTION, selection)
         putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, args)
-        putString(ContentResolver.QUERY_ARG_SQL_SORT_ORDER, "datetaken DESC, _id DESC")
+        putString(ContentResolver.QUERY_ARG_SQL_SORT_ORDER, "COALESCE(datetaken, date_modified * 1000) DESC, _id DESC")
         if (trashedOnly) {
             putInt(MediaStore.QUERY_ARG_MATCH_TRASHED, MediaStore.MATCH_ONLY)
         }
         if (limit > 0) {
             putInt(ContentResolver.QUERY_ARG_LIMIT, limit)
-            putInt(ContentResolver.QUERY_ARG_OFFSET, offset)
         }
     }
     resolver.query(
