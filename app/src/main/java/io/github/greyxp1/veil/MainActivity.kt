@@ -581,7 +581,7 @@ class MainActivity : Activity() {
     private fun open(folder: Folder) {
         when {
             folder === hiddenEntry -> requireUnlock(force = true) {
-                push(Screen(Home("Hidden", ::hiddenFolders, ::hiddenSource, { hiddenRoot()?.path }), parent = hiddenRoot()?.path, hidden = true))
+                push(Screen(Home("All", ::hiddenFolders, ::hiddenSource, { hiddenRoot()?.path }, start = 1, main = true), parent = hiddenRoot()?.path, hidden = true))
             }
             else -> {
                 val secret = isHidden(folder.path)
@@ -2357,7 +2357,7 @@ class MainActivity : Activity() {
     /**
      * The media of a folder and all its subfolders beside the list of those subfolders, switched by swiping or from
      * [tabs]. Without subfolders only the media shows, and only the list when it has room for everything in the folder
-     * at [own], except on the [main] screen.
+     * at [own], except on the main screen and in Hidden, which are [main].
      */
     private inner class Home(
         title: String,
