@@ -1,0 +1,5 @@
+<resources>
+    <color name="on_primary_container">@android:color/system_on_primary_container_light</color>
+    <color name="on_secondary_container">@android:color/system_on_secondary_container_light</color>
+    <color name="on_tertiary_container">@android:color/system_on_tertiary_container_light</color>
+</resources>

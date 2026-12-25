@@ -19,6 +19,7 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles("proguard-rules.pro")
             signingConfig = signingConfigs.getByName("debug")
         }
@@ -35,5 +36,6 @@ kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarg
 dependencies {
     // Unlike the platform class, it keeps lens tags when rewriting a file.
     implementation("androidx.exifinterface:exifinterface:1.4.1")
+    implementation("com.google.android.material:material:1.14.0")
     compileOnly("de.robv.android.xposed:api:82")
 }

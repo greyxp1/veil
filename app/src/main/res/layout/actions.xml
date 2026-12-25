@@ -1,0 +1,13 @@
+<com.google.android.material.floatingtoolbar.FloatingToolbarLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    style="?attr/floatingToolbarStyle"
+    android:layout_width="wrap_content"
+    android:layout_height="wrap_content"
+    android:layout_gravity="bottom|center_horizontal"
+    android:layout_margin="16dp">
+
+    <LinearLayout
+        android:id="@+id/buttons"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical" />
+</com.google.android.material.floatingtoolbar.FloatingToolbarLayout>

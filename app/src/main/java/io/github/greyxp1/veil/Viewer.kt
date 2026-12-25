@@ -3,51 +3,56 @@ package io.github.greyxp1.veil
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
-import android.view.animation.DecelerateInterpolator
 import android.graphics.Color
+import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.graphics.RectF
-import android.graphics.ImageDecoder
 import android.graphics.drawable.AnimatedImageDrawable
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.media.MediaPlayer
 import android.os.CancellationSignal
+import android.text.format.DateUtils
 import android.util.Size
 import android.view.GestureDetector
 import android.view.Gravity
+import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
+import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.MediaController
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.VideoView
+import com.google.android.material.button.MaterialButton
+import com.google.android.material.slider.Slider
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
+import com.google.android.material.R as M
 
 private const val MAX_ZOOM = 8f
 
 /** Full screen pager over a [Source] with pinch zoom for images and playback for videos. */
-class Viewer(private val activity: MainActivity, val source: Source, private var index: Int) : FrameLayout(activity) {
-    private val stage = FrameLayout(activity)
+class Viewer(private val activity: MainActivity, val source: Source, private var index: Int) : FrameLayout(activity.dark) {
+    private val stage = FrameLayout(context)
     private val pages = MutableList(3) { Page() }
     private var offset = 0f
     private var dragging = false
     private var verticalDrag = false
     private var panelOffset = 0f
     private var panelAnim: ValueAnimator? = null
-    private var loadedInfoId: Long? = null
+    private var loadedInfo: Media? = null
     private var downY = 0f
     private var downInPanel = false
     private var panelDragging = false
     private var pinched = false
     private var settling: ValueAnimator? = null
+    private val player = Player()
     private val current get() = pages[1]
     var leaving = false
         private set
@@ -55,33 +60,33 @@ class Viewer(private val activity: MainActivity, val source: Source, private var
 
     private val dp get() = resources.displayMetrics.density
     private val panelHeight get() = (height * 0.54f).coerceAtLeast(1f)
-    private val infoOpen get() = panelOffset > 0.5f
+    val infoOpen get() = panelOffset > 0.5f
 
-    private val infoContent = LinearLayout(activity).apply {
+    private val infoContent = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
         setPadding((22 * dp).toInt(), (4 * dp).toInt(), (22 * dp).toInt(), (24 * dp).toInt())
     }
-    private val infoScroll = ScrollView(activity).apply {
+    private val infoScroll = ScrollView(context).apply {
         isVerticalScrollBarEnabled = false
         addView(infoContent)
     }
-    private val infoPanel = LinearLayout(activity).apply {
+    private val infoPanel = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
         background = GradientDrawable().apply {
-            setColor(0xFF141414.toInt())
-            val r = 20f * dp
+            setColor(context.color(M.attr.colorSurfaceContainerLow))
+            val r = 28f * dp
             cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
         }
-        val handle = View(activity).apply {
+        val handle = View(context).apply {
             background = GradientDrawable().apply {
-                setColor(0x55FFFFFF)
+                setColor(context.color(M.attr.colorOnSurfaceVariant))
                 cornerRadius = 2f * dp
             }
         }
-        addView(handle, LinearLayout.LayoutParams((36 * dp).toInt(), (4 * dp).toInt()).apply {
+        addView(handle, LinearLayout.LayoutParams((32 * dp).toInt(), (4 * dp).toInt()).apply {
             gravity = Gravity.CENTER_HORIZONTAL
-            topMargin = (10 * dp).toInt()
-            bottomMargin = (8 * dp).toInt()
+            topMargin = (16 * dp).toInt()
+            bottomMargin = (12 * dp).toInt()
         })
         addView(infoScroll, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
         visibility = GONE
@@ -137,44 +142,41 @@ class Viewer(private val activity: MainActivity, val source: Source, private var
                 animatePanel(false)
             } else {
                 activity.toggleChrome()
-                current.controller?.show()
             }
         }
     })
 
     private fun ensureInfoLoaded() {
         val item = media ?: return
-        if (loadedInfoId == item.id) return
-        loadedInfoId = item.id
+        if (loadedInfo == item) return
+        loadedInfo = item
         infoContent.removeAllViews()
         infoScroll.scrollTo(0, 0)
         activity.loadInfo(item) { entries ->
-            if (media?.id != item.id) return@loadInfo
+            if (media != item) return@loadInfo
             infoContent.removeAllViews()
             infoContent.setPadding(
                 (22 * dp).toInt(), (4 * dp).toInt(),
                 (22 * dp).toInt(), activity.bottomInset + (24 * dp).toInt(),
             )
             if (!source.trashedOnly && activity.canEditInfo(item)) {
-                infoContent.addView(TextView(activity).apply {
-                    text = "Edit metadata"
-                    textSize = 15f
-                    setTextColor(activity.getColor(android.R.color.system_accent1_200))
-                    setPadding(0, (10 * dp).toInt(), 0, (10 * dp).toInt())
-                    setOnClickListener { media?.let(activity::editInfo) }
-                })
+                val edit = LayoutInflater.from(context).inflate(R.layout.button_tonal, infoContent, false) as MaterialButton
+                edit.text = "Edit metadata"
+                edit.setIconResource(R.drawable.ic_edit)
+                edit.setOnClickListener { media?.let(activity::editInfo) }
+                infoContent.addView(edit)
             }
             for ((k, v) in entries) {
-                infoContent.addView(TextView(activity).apply {
+                infoContent.addView(TextView(context).apply {
                     text = k
-                    textSize = 12f
-                    setTextColor(0x99FFFFFF.toInt())
+                    setTextAppearance(M.style.TextAppearance_Material3_LabelLarge)
+                    setTextColor(context.color(M.attr.colorOnSurfaceVariant))
                     setPadding(0, (10 * dp).toInt(), 0, (2 * dp).toInt())
                 })
-                infoContent.addView(TextView(activity).apply {
+                infoContent.addView(TextView(context).apply {
                     text = v
-                    textSize = 15f
-                    setTextColor(Color.WHITE)
+                    setTextAppearance(M.style.TextAppearance_Material3_BodyLarge)
+                    setTextColor(context.color(M.attr.colorOnSurface))
                     setTextIsSelectable(true)
                 })
             }
@@ -182,12 +184,14 @@ class Viewer(private val activity: MainActivity, val source: Source, private var
     }
 
     fun reloadInfo() {
-        loadedInfoId = null
+        loadedInfo = null
         if (infoOpen) ensureInfoLoaded()
     }
 
     private fun setPanelOffset(value: Float) {
+        val wasOpen = infoOpen
         panelOffset = value.coerceIn(0f, panelHeight)
+        if (infoOpen != wasOpen) activity.refreshMenu()
         val fraction = (panelOffset / panelHeight).coerceIn(0f, 1f)
         stage.translationY = -panelOffset * 0.5f
         val scale = 1f - 0.08f * fraction
@@ -240,6 +244,7 @@ class Viewer(private val activity: MainActivity, val source: Source, private var
         setBackgroundColor(Color.BLACK)
         addView(stage, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         pages.forEach { stage.addView(it, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)) }
+        addView(player.view)
         addView(infoPanel, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         refresh()
     }
@@ -258,7 +263,7 @@ class Viewer(private val activity: MainActivity, val source: Source, private var
         val replaced = prevId != null && prevId != newItem.id && settling == null && !dragging
         pages.forEachIndexed { i, page -> page.bind(source.items.getOrNull(index + i - 1), i == 1) }
         if (infoOpen) ensureInfoLoaded()
-        activity.invalidateOptionsMenu()
+        activity.refreshMenu()
         place()
         if (replaced && width > 0) {
             val fromRight = index == prevIndex
@@ -299,6 +304,9 @@ class Viewer(private val activity: MainActivity, val source: Source, private var
 
     fun stop() = pages.forEach { it.stop() }
 
+    /** Shows or hides the playback controls of an open video. */
+    fun showControls(show: Boolean) = player.show(show && !infoOpen && media?.video == true)
+
     private fun place() = pages.forEachIndexed { i, page -> page.translationX = (i - 1) * width + offset }
 
     private fun settle(direction: Int) {
@@ -332,6 +340,7 @@ class Viewer(private val activity: MainActivity, val source: Source, private var
     }
 
     override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+        if (player.owns(ev)) return false
         if (infoOpen && ev.y >= height - panelOffset) {
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
@@ -401,14 +410,73 @@ class Viewer(private val activity: MainActivity, val source: Source, private var
         return true
     }
 
-    private inner class Page : FrameLayout(activity) {
-        private val image = ImageView(activity).apply { scaleType = ImageView.ScaleType.MATRIX }
+    /** The playback controls above the floating toolbar. */
+    private inner class Player {
+        val view: View = LayoutInflater.from(context).inflate(R.layout.player, this@Viewer, false)
+        private val button = view.findViewById<MaterialButton>(R.id.play)
+        private val seek = view.findViewById<Slider>(R.id.seek)
+        private val time = view.findViewById<TextView>(R.id.time)
+        private var seeking = false
+        private var touched = false
+        private val video get() = current.video
+        private val tick = object : Runnable {
+            override fun run() {
+                update()
+                view.postDelayed(this, 200)
+            }
+        }
+
+        init {
+            view.visibility = GONE
+            button.setOnClickListener {
+                video?.run { if (isPlaying) pause() else start() }
+                update()
+            }
+            seek.addOnChangeListener { _, value, byUser ->
+                if (byUser) video?.run { seekTo((value * duration).toInt()) }
+            }
+            seek.addOnSliderTouchListener(object : Slider.OnSliderTouchListener {
+                override fun onStartTrackingTouch(slider: Slider) { seeking = true }
+                override fun onStopTrackingTouch(slider: Slider) { seeking = false }
+            })
+        }
+
+        /** Whether the touch began on the controls. */
+        fun owns(ev: MotionEvent): Boolean {
+            if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+                touched = view.visibility == VISIBLE && ev.y >= view.top && ev.y <= view.bottom
+            }
+            return touched
+        }
+
+        fun show(show: Boolean) {
+            view.removeCallbacks(tick)
+            view.visibility = if (show) VISIBLE else GONE
+            if (!show) return
+            (view.layoutParams as LayoutParams).bottomMargin = activity.bottomInset + (96 * dp).toInt()
+            view.requestLayout()
+            tick.run()
+        }
+
+        private fun update() {
+            val video = video ?: return
+            val length = video.duration
+            button.setIconResource(if (video.isPlaying) R.drawable.ic_pause else R.drawable.ic_play)
+            button.contentDescription = if (video.isPlaying) "Pause" else "Play"
+            if (length <= 0) return
+            if (!seeking) seek.value = (video.currentPosition / length.toFloat()).coerceIn(0f, 1f)
+            time.text = "${DateUtils.formatElapsedTime(video.currentPosition / 1000L)} / ${DateUtils.formatElapsedTime(length / 1000L)}"
+        }
+    }
+
+    private inner class Page : FrameLayout(context) {
+        private val image = ImageView(context).apply { scaleType = ImageView.ScaleType.MATRIX }
         private val transform = Matrix()
         private var base = 1f
         var media: Media? = null
         private var signal: CancellationSignal? = null
-        private var video: VideoView? = null
-        var controller: MediaController? = null
+        var video: VideoView? = null
+            private set
 
         init {
             addView(image, LayoutParams(-1, -1))
@@ -464,9 +532,7 @@ class Viewer(private val activity: MainActivity, val source: Source, private var
         private fun play() {
             if (video != null) return
             val item = media ?: return
-            val controller = MediaController(activity).also { controller = it }
-            video = VideoView(activity).apply {
-                setMediaController(controller)
+            video = VideoView(context).apply {
                 setOnPreparedListener { mp ->
                     image.visibility = GONE
                     requestLayout()
@@ -479,12 +545,9 @@ class Viewer(private val activity: MainActivity, val source: Source, private var
                 setVideoURI(item.uri)
             }
             addView(video, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT, Gravity.CENTER))
-            controller.setAnchorView(this)
         }
 
         fun stop() {
-            controller?.hide()
-            controller = null
             video?.let {
                 it.stopPlayback()
                 removeView(it)

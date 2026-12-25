@@ -27,6 +27,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
 import android.view.Gravity
+import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.TextureView
@@ -34,6 +35,7 @@ import android.view.View
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.google.android.material.button.MaterialButton
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -41,12 +43,13 @@ import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
+import com.google.android.material.R as M
 
 /** Built-in video editor supporting trim, crop, 90-degree rotation, and mute. */
 class VideoEditor(
     private val activity: MainActivity,
     val media: Media,
-) : LinearLayout(activity) {
+) : LinearLayout(activity.dark) {
 
     private val dp get() = resources.displayMetrics.density
     private val handler = Handler(Looper.getMainLooper())
@@ -73,17 +76,17 @@ class VideoEditor(
     private var playing = false
     private var released = false
 
-    private val previewStage = FrameLayout(activity)
-    private val textureView = TextureView(activity)
+    private val previewStage = FrameLayout(context)
+    private val textureView = TextureView(context)
     private val cropOverlay = CropOverlay()
     private val trimBar = TrimBar()
-    private val timeLabel = TextView(activity).apply {
-        setTextColor(0xCCFFFFFF.toInt())
-        textSize = 13f
+    private val timeLabel = TextView(context).apply {
+        setTextAppearance(M.style.TextAppearance_Material3_LabelLarge)
+        setTextColor(context.color(M.attr.colorOnSurfaceVariant))
         gravity = Gravity.CENTER
     }
-    private val muteBtn: TextView
-    private val resetCropBtn: TextView
+    private val muteBtn: MaterialButton
+    private val resetCropBtn: MaterialButton
 
     private val playheadTick = object : Runnable {
         override fun run() {
@@ -109,29 +112,27 @@ class VideoEditor(
         previewStage.addView(cropOverlay, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(previewStage, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
 
-        val controls = LinearLayout(activity).apply {
+        val controls = LinearLayout(context).apply {
             orientation = VERTICAL
-            setBackgroundColor(0xFF101010.toInt())
+            background = GradientDrawable().apply {
+                setColor(context.color(M.attr.colorSurfaceContainer))
+                cornerRadius = 28 * dp
+            }
             setPadding((14 * dp).toInt(), (10 * dp).toInt(), (14 * dp).toInt(), (12 * dp).toInt())
         }
 
-        val btnRow = LinearLayout(activity).apply {
+        val btnRow = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER
         }
-        fun pill(label: String, onClick: () -> Unit) = TextView(activity).apply {
-            text = label
-            setTextColor(Color.WHITE)
-            textSize = 14f
-            setPadding((14 * dp).toInt(), (8 * dp).toInt(), (14 * dp).toInt(), (8 * dp).toInt())
-            background = GradientDrawable().apply {
-                setColor(0xFF242424.toInt())
-                cornerRadius = 18 * dp
+        fun pill(label: String, icon: Int, onClick: () -> Unit) =
+            (LayoutInflater.from(context).inflate(R.layout.button_tonal, btnRow, false) as MaterialButton).apply {
+                text = label
+                setIconResource(icon)
+                setOnClickListener { onClick() }
             }
-            setOnClickListener { onClick() }
-        }
 
-        val rotateBtn = pill("Rotate") {
+        val rotateBtn = pill("Rotate", R.drawable.ic_rotate) {
             extraRotation = (extraRotation + 90) % 360
             // Rotate existing crop box 90 degrees clockwise to stay aligned with content.
             val nl = 1f - cropBottom
@@ -142,11 +143,13 @@ class VideoEditor(
             updatePreviewTransform()
             cropOverlay.invalidate()
         }
-        muteBtn = pill("Mute") {
+        muteBtn = pill("Mute", R.drawable.ic_mute) {
             muted = !muted
             updateMuteUi()
         }
-        resetCropBtn = pill("Reset crop") {
+        muteBtn.isCheckable = true
+        muteBtn.isToggleCheckedStateOnClick = false
+        resetCropBtn = pill("Reset crop", R.drawable.ic_crop) {
             cropLeft = 0f; cropTop = 0f; cropRight = 1f; cropBottom = 1f
             updateCropResetVisibility()
             cropOverlay.invalidate()
@@ -182,7 +185,7 @@ class VideoEditor(
 
     private fun updateMuteUi() {
         muteBtn.text = if (muted) "Muted" else "Mute"
-        (muteBtn.background as? GradientDrawable)?.setColor(if (muted) 0xFF3E4C66.toInt() else 0xFF242424.toInt())
+        muteBtn.isChecked = muted
         val vol = if (muted) 0f else 1f
         runCatching { player?.setVolume(vol, vol) }
     }
@@ -766,9 +769,9 @@ class VideoEditor(
         private var thumbs: List<Bitmap> = emptyList()
         private val handleW = 14f * dp
         private val dimPaint = Paint().apply { color = 0xAA000000.toInt() }
-        private val handlePaint = Paint().apply { color = Color.WHITE }
-        private val gripPaint = Paint().apply { color = 0xFF222222.toInt(); strokeWidth = 2f * dp; strokeCap = Paint.Cap.ROUND }
-        private val borderPaint = Paint().apply { color = Color.WHITE; style = Paint.Style.STROKE; strokeWidth = 2.5f * dp }
+        private val handlePaint = Paint().apply { color = context.color(androidx.appcompat.R.attr.colorPrimary) }
+        private val gripPaint = Paint().apply { color = context.color(M.attr.colorOnPrimary); strokeWidth = 2f * dp; strokeCap = Paint.Cap.ROUND }
+        private val borderPaint = Paint().apply { color = context.color(androidx.appcompat.R.attr.colorPrimary); style = Paint.Style.STROKE; strokeWidth = 2.5f * dp }
         private val playheadPaint = Paint().apply { color = Color.WHITE; strokeWidth = 2f * dp }
         private var activeHandle = 0 // 0=none, 1=start, 2=end, 3=scrub
 

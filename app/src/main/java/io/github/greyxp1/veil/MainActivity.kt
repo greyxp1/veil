@@ -3,35 +3,32 @@ package io.github.greyxp1.veil
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
-import android.app.Activity
-import android.app.AlertDialog
-import android.app.DatePickerDialog
 import android.app.KeyguardManager
-import android.app.TimePickerDialog
-import android.content.BroadcastReceiver
-import android.content.Context
-import android.content.IntentFilter
-import android.graphics.BitmapShader
-import android.graphics.Canvas
-import android.graphics.Shader
-import android.graphics.Typeface
-import android.hardware.biometrics.BiometricManager
-import android.hardware.biometrics.BiometricPrompt
 import android.content.ActivityNotFoundException
+import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ContentResolver
-import android.database.ContentObserver
 import android.content.ContentUris
 import android.content.ContentValues
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.SharedPreferences
+import android.content.res.ColorStateList
+import android.database.ContentObserver
 import android.graphics.Bitmap
+import android.graphics.BitmapShader
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Insets
+import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.Point
-import android.graphics.drawable.ColorDrawable
+import android.graphics.Shader
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.hardware.biometrics.BiometricManager
+import android.hardware.biometrics.BiometricPrompt
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Bundle
@@ -45,7 +42,6 @@ import android.text.Editable
 import android.text.InputType
 import android.text.SpannableStringBuilder
 import android.text.Spanned
-import android.text.TextUtils
 import android.text.TextWatcher
 import android.text.format.Formatter
 import android.text.style.ForegroundColorSpan
@@ -53,10 +49,11 @@ import android.text.style.RelativeSizeSpan
 import android.util.Log
 import android.util.LruCache
 import android.util.Size
-import android.view.ActionMode
+import android.view.ContextThemeWrapper
 import android.view.DragEvent
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.LayoutInflater
 import android.view.Menu
 import android.view.MenuItem
 import android.view.MotionEvent
@@ -64,32 +61,52 @@ import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
+import android.view.ViewOutlineProvider
 import android.view.WindowInsets
-import android.view.WindowInsetsController
-import android.view.animation.DecelerateInterpolator
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
-import android.widget.ArrayAdapter
 import android.widget.BaseAdapter
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
-import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.SectionIndexer
-import android.widget.Spinner
 import android.widget.TextView
-import android.widget.Toast
-import android.window.OnBackInvokedCallback
+import android.window.BackEvent
+import android.window.OnBackAnimationCallback
 import android.window.OnBackInvokedDispatcher
+import androidx.activity.OnBackPressedCallback
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.WindowCompat
+import androidx.core.widget.doAfterTextChanged
+import androidx.dynamicanimation.animation.DynamicAnimation
+import androidx.dynamicanimation.animation.FloatValueHolder
+import androidx.dynamicanimation.animation.SpringAnimation
 import androidx.exifinterface.media.ExifInterface
+import com.google.android.material.appbar.MaterialToolbar
+import com.google.android.material.bottomsheet.BottomSheetBehavior
+import com.google.android.material.bottomsheet.BottomSheetDialog
+import com.google.android.material.button.MaterialButton
+import com.google.android.material.button.MaterialButtonToggleGroup
+import com.google.android.material.color.MaterialColors
+import com.google.android.material.datepicker.MaterialDatePicker
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.google.android.material.floatingtoolbar.FloatingToolbarLayout
+import com.google.android.material.listitem.ListItemLayout
+import com.google.android.material.progressindicator.LinearProgressIndicator
+import com.google.android.material.snackbar.Snackbar
+import com.google.android.material.textfield.TextInputLayout
+import com.google.android.material.timepicker.MaterialTimePicker
+import com.google.android.material.timepicker.TimeFormat
 import java.io.File
 import java.io.IOException
 import java.text.DateFormat
 import java.time.Instant
 import java.time.ZoneId
+import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.Date
 import java.util.Locale
@@ -105,9 +122,16 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import com.google.android.material.R as M
 
 private const val PAGE = 120
 private const val COLUMNS = 4
+
+/** The space around tiles, in dp. */
+private const val GAP = 4
+
+/** The height of the app bar, in dp. */
+private const val APP_BAR = 64
 
 private const val SHARE = 1
 private const val EDIT = 2
@@ -206,7 +230,7 @@ private object Ops {
     }
 }
 
-class MainActivity : Activity() {
+class MainActivity : AppCompatActivity() {
     val io = Executors.newCachedThreadPool()
 
         // Keep at most 128 queued thumbnail tasks so fast scrolling never piles up stale work.
@@ -264,11 +288,62 @@ class MainActivity : Activity() {
     private val redoStack = ArrayList<UndoEntry>()
 
     private lateinit var holder: FrameLayout
-    private lateinit var scrim: View
+    private lateinit var root: FrameLayout
+    private lateinit var toolbar: MaterialToolbar
+    private var toolbarDark = false
+    private var actions: FloatingToolbarLayout? = null
+    private var shownActions: List<Action> = emptyList()
+
+    /** Whether the toolbars show over an open photo or video. */
+    var chrome = true
+        private set
+
+    /** Colours for views over photos and videos, which stay dark. */
+    val dark by lazy { ContextThemeWrapper(this, R.style.Theme_Dark) }
+
+    /** The system bars, with the app bar as part of the top one. */
     private var bars = Insets.NONE
     val bottomInset get() = bars.bottom
     private var thumbSize = 0
-    private val backCallback = OnBackInvokedCallback { back() }
+    private val backCallback = object : OnBackAnimationCallback {
+        private var peeked: View? = null
+
+        override fun onBackStarted(event: BackEvent) {
+            val top = stack.last()
+            if (stack.size < 2 || (top.view as? Viewer)?.infoOpen == true || activeGrid()?.selecting == true) return
+            peeked = top.view
+            val below = stack[stack.size - 2].view
+            below.alpha = 1f
+            holder.addView(below, 0)
+            top.view.outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) = outline.setRoundRect(0, 0, view.width, view.height, dp(28).toFloat())
+            }
+            top.view.clipToOutline = true
+            if (top.view.background == null) top.view.setBackgroundColor(color(android.R.attr.colorBackground))
+        }
+
+        override fun onBackProgressed(event: BackEvent) {
+            val view = peeked ?: return
+            val side = if (event.swipeEdge == BackEvent.EDGE_LEFT) 1 else -1
+            view.scaleX = 1 - 0.1f * event.progress
+            view.scaleY = view.scaleX
+            view.translationX = side * dp(16) * event.progress
+        }
+
+        override fun onBackCancelled() {
+            val view = peeked ?: return
+            peeked = null
+            view.animate().scaleX(1f).scaleY(1f).translationX(0f).setDuration(150).withEndAction {
+                view.clipToOutline = false
+                if (stack.lastOrNull()?.view === view) while (holder.childCount > 1) holder.removeViewAt(0)
+            }.start()
+        }
+
+        override fun onBackInvoked() {
+            peeked = null
+            back()
+        }
+    }
     private var backRegistered = false
 
     private fun runIo(task: () -> Unit) {
@@ -295,10 +370,7 @@ class MainActivity : Activity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        window.requestFeature(android.view.Window.FEATURE_ACTION_BAR_OVERLAY)
         super.onCreate(savedInstanceState)
-        window.setBackgroundDrawable(ColorDrawable(Color.BLACK))
-        actionBar!!.setBackgroundDrawable(ColorDrawable(0xE6000000.toInt()))
         thumbSize = min(resources.displayMetrics.widthPixels / COLUMNS, 256)
         val module = moduleSettings()
         moduleEnabled = module != null
@@ -320,18 +392,17 @@ class MainActivity : Activity() {
         saveUnlock()
 
         holder = FrameLayout(this)
-        scrim = View(this).apply { setBackgroundColor(Color.BLACK) }
-        val root = FrameLayout(this).apply {
+        root = FrameLayout(this).apply {
             addView(holder)
-            addView(scrim, FrameLayout.LayoutParams(-1, 0))
             setOnApplyWindowInsetsListener { _, insets ->
-                bars = insets.getInsets(WindowInsets.Type.systemBars())
-                scrim.layoutParams.height = bars.top
-                scrim.requestLayout()
+                val system = insets.getInsets(WindowInsets.Type.systemBars())
+                bars = Insets.of(system.left, system.top + dp(APP_BAR), system.right, system.bottom)
+                layoutToolbar()
                 pad()
-                WindowInsets.CONSUMED
+                insets
             }
         }
+        showToolbar(dark = false)
         setContentView(root)
         contentResolver.registerContentObserver(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, true, mediaObserver)
         contentResolver.registerContentObserver(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, true, mediaObserver)
@@ -382,11 +453,7 @@ class MainActivity : Activity() {
             requestAccess()
         } else {
             holder.removeAllViews()
-            holder.addView(TextView(this).apply {
-                text = "Veil needs all files access to manage photos."
-                gravity = Gravity.CENTER
-                setOnClickListener { requestAccess() }
-            })
+            layoutInflater.inflate(R.layout.access, holder).findViewById<View>(R.id.allow).setOnClickListener { requestAccess() }
         }
     }
 
@@ -509,8 +576,6 @@ class MainActivity : Activity() {
             })
     }
 
-    private fun refreshMenu() = invalidateOptionsMenu()
-
     // Folders
 
     private fun isHidden(path: String) = hidden.any { path.isUnder(it) }
@@ -619,7 +684,7 @@ class MainActivity : Activity() {
 
     private fun deleteForever(items: List<Media>) {
         if (items.isEmpty()) return
-        AlertDialog.Builder(this)
+        MaterialAlertDialogBuilder(this)
             .setMessage(if (items.size == 1) "Permanently delete 1 item?" else "Permanently delete ${items.size} items?")
             .setNegativeButton("Cancel", null)
             .setPositiveButton("Delete") { _, _ ->
@@ -672,18 +737,14 @@ class MainActivity : Activity() {
     }
 
     private fun createFolder(parent: String) {
-        val name = EditText(this).apply {
-            hint = "Name"
-            inputType = InputType.TYPE_CLASS_TEXT
-        }
-        AlertDialog.Builder(this)
+        val form = form()
+        val name = field(form, "Name")
+        MaterialAlertDialogBuilder(this)
             .setTitle("New folder")
-            .setView(FrameLayout(this).apply {
-                setPadding(dp(20), dp(8), dp(20), 0)
-                addView(name)
-            })
+            .setView(form)
+            .setNegativeButton("Cancel", null)
             .setPositiveButton("Create") { _, _ ->
-                val path = parent + name.text.toString().trim().trim('/') + "/"
+                val path = parent + name.value.trim('/') + "/"
                 if (path == "$parent/") return@setPositiveButton
                 val dir = File(storage, path)
                 if (dir.mkdirs() || dir.isDirectory) {
@@ -886,7 +947,7 @@ class MainActivity : Activity() {
     }
 
     private fun undoEdit(media: Media) {
-        AlertDialog.Builder(this)
+        MaterialAlertDialogBuilder(this)
             .setMessage("Undo the last edit to this ${if (media.video) "video" else "photo"}?")
             .setNegativeButton("Cancel", null)
             .setPositiveButton("Undo") { _, _ ->
@@ -941,27 +1002,16 @@ class MainActivity : Activity() {
         val tmp = File(dir, ".veil_edit_${System.currentTimeMillis()}.mp4")
         editor.stop()
 
-        val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            isIndeterminate = false
-            max = 100
-        }
-        val label = TextView(this).apply {
-            text = "Saving video…"
-            setPadding(0, 0, 0, dp(8))
-        }
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(24), dp(18), dp(24), dp(18))
-            addView(label)
-            addView(bar)
-        }
-        val dlg = AlertDialog.Builder(this).setView(box).setCancelable(false).create().also { it.show() }
+        val box = layoutInflater.inflate(R.layout.progress, root, false)
+        val bar = box.findViewById<LinearProgressIndicator>(R.id.bar)
+        val label = box.findViewById<TextView>(R.id.label).apply { text = "Saving video…" }
+        val dlg = MaterialAlertDialogBuilder(this).setView(box).setCancelable(false).show()
 
         Ops.run {
             val err = runCatching {
                 editor.saveTo(tmp) { pct ->
                     runOnUiThread {
-                        bar.progress = pct
+                        bar.setProgressCompat(pct, true)
                         label.text = "Saving video… $pct%"
                     }
                 }
@@ -1122,50 +1172,48 @@ class MainActivity : Activity() {
     }
 
     private fun showInfoEditor(media: Media, file: File, old: Metadata) {
-        val form = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(8), dp(20), 0)
-        }
-        fun field(label: String, value: String) = EditText(this).apply {
-            setText(value)
-            inputType = InputType.TYPE_CLASS_TEXT
-            form.addView(TextView(context).apply {
-                text = label
-                textSize = 12f
-                setPadding(dp(4), dp(8), 0, 0)
-            })
-            form.addView(this, LinearLayout.LayoutParams(-1, -2))
-        }
+        val form = form()
+        fun field(label: String, value: String) = field(form, label, value)
         val zone = ZoneId.systemDefault()
         var date = Instant.ofEpochMilli(old.date).atZone(zone)
         var dateChanged = false
         val extension = file.extension.let { if (it.isEmpty()) it else ".$it" }
         val name = field("Name", old.name.removeSuffix(extension))
         field("Date", "").apply {
-            isFocusable = false
-            fun update() = setText(DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date.from(date.toInstant())))
+            val input = editText!!
+            input.isFocusable = false
+            fun update() = input.setText(DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date.from(date.toInstant())))
             update()
-            setOnClickListener {
-                DatePickerDialog(context, { _, year, month, day ->
-                    TimePickerDialog(context, { _, hour, minute ->
-                        date = date.toLocalDateTime().withDayOfMonth(1).withYear(year).withMonth(month + 1).withDayOfMonth(day)
-                            .withHour(hour).withMinute(minute).atZone(zone)
+            input.setOnClickListener {
+                // The date picker works in UTC.
+                val days = MaterialDatePicker.Builder.datePicker()
+                    .setSelection(date.toLocalDate().atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()).build()
+                days.addOnPositiveButtonClickListener { picked ->
+                    val time = MaterialTimePicker.Builder()
+                        .setTimeFormat(if (android.text.format.DateFormat.is24HourFormat(context)) TimeFormat.CLOCK_24H else TimeFormat.CLOCK_12H)
+                        .setHour(date.hour).setMinute(date.minute).build()
+                    time.addOnPositiveButtonClickListener {
+                        val day = Instant.ofEpochMilli(picked).atZone(ZoneOffset.UTC).toLocalDate()
+                        date = date.toLocalTime().withHour(time.hour).withMinute(time.minute).atDate(day).atZone(zone)
                         dateChanged = true
                         update()
-                    }, date.hour, date.minute, android.text.format.DateFormat.is24HourFormat(context)).show()
-                }, date.year, date.monthValue - 1, date.dayOfMonth).show()
+                    }
+                    time.show(supportFragmentManager, null)
+                }
+                days.show(supportFragmentManager, null)
             }
         }
         val coordinates = old.location?.let { (lat, long) -> String.format(Locale.US, "%.6f, %.6f", lat, long) }.orEmpty()
         val exif = media.writableExif
-        val location = if (exif) field("Location", coordinates).apply { hint = "Latitude, longitude" } else null
+        val location = if (exif) field("Location", coordinates).apply { placeholderText = "Latitude, longitude" } else null
         val make = if (exif) field("Camera make", old.make) else null
         val model = if (exif) field("Camera model", old.model) else null
         val description = if (exif) field("Description", old.description) else null
 
         /** Reads the form, or marks the first field that can't be saved. */
         fun read(): Metadata? {
-            val stem = name.text.toString().trim()
+            for (input in listOfNotNull(name, location, make, model, description)) input.error = null
+            val stem = name.value
             val newName = stem + extension
             if (stem.isEmpty() || stem.startsWith(".") || '/' in stem) {
                 name.error = "Enter a file name"
@@ -1175,14 +1223,14 @@ class MainActivity : Activity() {
                 name.error = "Already used in this folder"
                 return null
             }
-            val place = location?.text?.toString()?.trim().orEmpty()
+            val place = location?.value.orEmpty()
             val parts = place.split(',').mapNotNull { it.trim().toDoubleOrNull() }
             if (place.isNotEmpty() && !(parts.size == 2 && parts[0] in -90.0..90.0 && parts[1] in -180.0..180.0)) {
                 location?.error = "Enter a latitude and longitude, such as 45.5, -73.6"
                 return null
             }
             for (input in listOfNotNull(make, model, description)) {
-                if (input.text.any { it.code > 127 }) {
+                if (input.value.any { it.code > 127 }) {
                     input.error = "EXIF only allows unaccented characters here"
                     return null
                 }
@@ -1191,13 +1239,13 @@ class MainActivity : Activity() {
                 newName,
                 if (dateChanged) date.toInstant().toEpochMilli() else old.date,
                 if (place == coordinates) old.location else if (place.isEmpty()) null else parts[0] to parts[1],
-                make?.text?.toString()?.trim().orEmpty(),
-                model?.text?.toString()?.trim().orEmpty(),
-                description?.text?.toString()?.trim().orEmpty(),
+                make?.value.orEmpty(),
+                model?.value.orEmpty(),
+                description?.value.orEmpty(),
             )
         }
 
-        val dialog = AlertDialog.Builder(this)
+        val dialog = MaterialAlertDialogBuilder(this)
             .setTitle("Edit metadata")
             .setView(ScrollView(this).apply { addView(form) })
             .setNegativeButton("Cancel", null)
@@ -1261,155 +1309,115 @@ class MainActivity : Activity() {
         .firstOrNull { isHidden(it.path) && (it.parent.isEmpty() || !isHidden(it.parent)) }
         ?.path ?: hidden.firstOrNull().orEmpty()
 
-    private fun chooseFolder(
-        items: List<Media>,
-        chosen: List<Folder> = emptyList(),
-        dir: String = "",
-        pickerUnlocked: Boolean = false,
-        onDone: (() -> Unit)? = null,
-    ) {
-        val unlocked = pickerUnlocked || stack.any { it.hidden }
-        val locked = !unlocked && hidden.isNotEmpty()
-        val shown = folders.values.filter { f ->
-            (!locked || !isHidden(f.path)) && chosen.none { f.path.isUnder(it.path) }
-        }
-        val entries = if (dir.isEmpty()) {
-            ordered(shown.filter { it.parent.isEmpty() && !isHidden(it.path) })
-        } else {
-            ordered(shown.filter { it.parent.equals(dir, ignoreCase = true) })
-        }
-        val applyMove = { target: String ->
-            if (chosen.isNotEmpty()) moveFolders(chosen, target, onDone) else move(items, target)
-        }
-        val canMoveHere = dir.isNotEmpty() || chosen.isNotEmpty()
-        val builder = AlertDialog.Builder(this)
-            .setTitle(dir.trimEnd('/').ifEmpty { "Move to folder" })
-            .setNeutralButton("New folder") { _, _ -> newFolder(items, chosen, dir, onDone) }
-            .setNegativeButton("Cancel", null)
-        if (canMoveHere) {
-            builder.setPositiveButton("Move here") { _, _ -> applyMove(dir) }
-        }
-        val dialog = builder.create()
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(4), dp(16), 0)
-        }
-        val query = EditText(this).apply {
-            hint = "Search folders"
-            inputType = InputType.TYPE_CLASS_TEXT
-            setSingleLine()
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            background = GradientDrawable().apply {
-                setColor(0x18FFFFFF)
-                cornerRadius = dp(10).toFloat()
+    /** Asks for a folder to move [items] or the [chosen] folders to. */
+    private fun chooseFolder(items: List<Media>, chosen: List<Folder> = emptyList(), onDone: (() -> Unit)? = null) {
+        var dir = ""
+        var pickerUnlocked = false
+        val sheet = BottomSheetDialog(this)
+        val content = layoutInflater.inflate(R.layout.folders, root, false)
+        val title = content.findViewById<TextView>(R.id.title)
+        val query = content.findViewById<EditText>(R.id.input).apply { hint = "Search folders" }
+        val clear = content.findViewById<View>(R.id.clear)
+        val moveHere = content.findViewById<View>(R.id.move)
+        var rows: List<Triple<String, Int, () -> Unit>> = emptyList()
+        val adapter = object : BaseAdapter() {
+            override fun getCount() = rows.size
+            override fun getItem(position: Int) = rows[position]
+            override fun getItemId(position: Int) = position.toLong()
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val view = (convertView ?: layoutInflater.inflate(R.layout.row, parent, false)) as ListItemLayout
+                val (text, icon, action) = rows[position]
+                view.findViewById<TextView>(R.id.label).apply {
+                    this.text = text
+                    setCompoundDrawablesRelativeWithIntrinsicBounds(icon, 0, R.drawable.ic_chevron, 0)
+                }
+                view.findViewById<View>(R.id.card).setOnClickListener { action() }
+                view.updateAppearance(position, count)
+                return view
             }
         }
-        val list = ListView(this).apply {
-            divider = null
-            dividerHeight = 0
-        }
-        var displayed: List<Pair<String, () -> Unit>> = emptyList()
-        fun rowView(text: String, subtitle: Boolean = false) = TextView(this).apply {
-            this.text = text
-            textSize = 15f
-            setTextColor(if (subtitle) 0xFFB0B0B0.toInt() else Color.WHITE)
-            setPadding(dp(8), dp(12), dp(8), dp(12))
-            isSingleLine = true
-            ellipsize = TextUtils.TruncateAt.MIDDLE
-        }
-        fun rebuild(text: String) {
-            val q = text.trim()
-            displayed = buildList {
-                if (q.isEmpty()) {
-                    if (dir.isNotEmpty()) {
-                        val up = dir.trimEnd('/').substringBeforeLast('/', "").let { if (it.isEmpty()) "" else "$it/" }
-                        add("←  Back" to { dialog.dismiss(); chooseFolder(items, chosen, up, pickerUnlocked && up.isNotEmpty(), onDone) })
-                    }
-                    for (f in entries) {
-                        val prefix = if (isPinned(f.path)) "📌 " else ""
-                        val label = "$prefix${f.name}  ›"
-                        add(label to {
-                            dialog.dismiss()
-                            chooseFolder(items, chosen, f.path, pickerUnlocked, onDone)
-                        })
-                    }
-                    if (dir.isEmpty() && hidden.isNotEmpty()) {
-                        add("Hidden  ›" to {
-                            dialog.dismiss()
-                            if (unlocked) chooseFolder(items, chosen, hiddenRootPath(), true, onDone)
-                            else requireUnlock(force = true) {
-                                Lock.until = 0
-                                saveUnlock()
-                                chooseFolder(items, chosen, hiddenRootPath(), true, onDone)
-                            }
-                        })
-                    }
+        lateinit var up: OnBackPressedCallback
+
+        fun open(path: String) {
+            dir = path
+            val unlocked = pickerUnlocked || stack.any { it.hidden }
+            val locked = !unlocked && hidden.isNotEmpty()
+            val shown = folders.values.filter { f -> (!locked || !isHidden(f.path)) && chosen.none { f.path.isUnder(it.path) } }
+            val unlockHidden = {
+                if (unlocked) {
+                    pickerUnlocked = true
+                    open(hiddenRootPath())
                 } else {
-                    val found = shown.filter { it.path.contains(q, ignoreCase = true) }
-                        .sortedWith(compareByDescending<Folder> { it.name.startsWith(q, ignoreCase = true) }.thenBy { it.path.lowercase() })
-                    for (f in found) {
-                        add("${f.path.trimEnd('/')}  ›" to {
-                            dialog.dismiss()
-                            chooseFolder(items, chosen, f.path, pickerUnlocked, onDone)
-                        })
-                    }
-                    if (locked) {
-                        add("Unlock Hidden…" to {
-                            dialog.dismiss()
-                            requireUnlock(force = true) {
-                                Lock.until = 0
-                                saveUnlock()
-                                chooseFolder(items, chosen, hiddenRootPath(), true, onDone)
-                            }
-                        })
+                    requireUnlock(force = true) {
+                        Lock.until = 0
+                        saveUnlock()
+                        pickerUnlocked = true
+                        open(hiddenRootPath())
                     }
                 }
             }
-            list.adapter = object : BaseAdapter() {
-                override fun getCount() = displayed.size
-                override fun getItem(p: Int) = displayed[p]
-                override fun getItemId(p: Int) = p.toLong()
-                override fun getView(p: Int, convertView: View?, parent: ViewGroup): View {
-                    val text = displayed[p].first
-                    val isBack = text.startsWith("←")
-                    return rowView(text, isBack)
+            val text = query.text.toString().trim()
+            rows = buildList {
+                if (text.isEmpty()) {
+                    val entries = shown.filter { it.parent.equals(dir, ignoreCase = true) && (dir.isNotEmpty() || !isHidden(it.path)) }
+                    for (f in ordered(entries)) add(Triple(f.name, if (isPinned(f.path)) R.drawable.ic_pin else R.drawable.ic_folder) { open(f.path) })
+                    if (dir.isEmpty() && hidden.isNotEmpty()) add(Triple("Hidden", R.drawable.ic_lock, unlockHidden))
+                } else {
+                    val found = shown.filter { it.path.contains(text, ignoreCase = true) }
+                        .sortedWith(compareByDescending<Folder> { it.name.startsWith(text, ignoreCase = true) }.thenBy { it.path.lowercase() })
+                    for (f in found) {
+                        add(Triple(f.path.trimEnd('/'), R.drawable.ic_folder) {
+                            query.setText("")
+                            open(f.path)
+                        })
+                    }
+                    if (locked) add(Triple("Unlock Hidden…", R.drawable.ic_lock, unlockHidden))
                 }
+            }
+            adapter.notifyDataSetChanged()
+            title.text = dir.trimEnd('/').ifEmpty { "Move to folder" }
+            moveHere.isEnabled = dir.isNotEmpty() || chosen.isNotEmpty()
+            up.isEnabled = dir.isNotEmpty()
+        }
+        up = object : OnBackPressedCallback(false) {
+            override fun handleOnBackPressed() {
+                val parent = dir.trimEnd('/').substringBeforeLast('/', "").let { if (it.isEmpty()) "" else "$it/" }
+                if (parent.isEmpty()) pickerUnlocked = false
+                open(parent)
             }
         }
-        list.setOnItemClickListener { _, _, pos, _ -> displayed.getOrNull(pos)?.second?.invoke() }
-        query.addTextChangedListener(object : TextWatcher {
-            override fun afterTextChanged(s: Editable) = rebuild(s.toString())
-            override fun beforeTextChanged(s: CharSequence, start: Int, count: Int, after: Int) {}
-            override fun onTextChanged(s: CharSequence, start: Int, before: Int, count: Int) {}
-        })
-        rebuild("")
-        box.addView(query, LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, dp(4), 0, dp(8)) })
-        box.addView(list, LinearLayout.LayoutParams(-1, dp(320)))
-        dialog.setView(box)
-        dialog.show()
+        moveHere.setOnClickListener {
+            sheet.dismiss()
+            if (chosen.isNotEmpty()) moveFolders(chosen, dir, onDone) else move(items, dir)
+        }
+        content.findViewById<View>(R.id.create).setOnClickListener {
+            sheet.dismiss()
+            newFolder(items, chosen, dir, onDone)
+        }
+        clear.setOnClickListener { query.setText("") }
+        query.doAfterTextChanged {
+            clear.visibility = if (it.isNullOrEmpty()) View.GONE else View.VISIBLE
+            open(dir)
+        }
+        content.findViewById<ListView>(R.id.list).adapter = adapter
+        open("")
+        sheet.setContentView(content)
+        sheet.behavior.skipCollapsed = true
+        sheet.behavior.state = BottomSheetBehavior.STATE_EXPANDED
+        sheet.show()
+        sheet.onBackPressedDispatcher.addCallback(up)
     }
 
     private fun newFolder(items: List<Media>, chosen: List<Folder> = emptyList(), parent: String = "", onDone: (() -> Unit)? = null) {
-        val name = EditText(this).apply {
-            hint = "Name"
-            inputType = InputType.TYPE_CLASS_TEXT
-        }
-        val form = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(8), dp(20), 0)
-            if (parent.isNotEmpty()) {
-                addView(TextView(context).apply {
-                    text = "In ${parent.trimEnd('/')}"
-                    setPadding(0, 0, 0, dp(8))
-                })
-            }
-            addView(name)
-        }
-        AlertDialog.Builder(this)
+        val form = form()
+        val name = field(form, "Name")
+        if (parent.isNotEmpty()) name.helperText = "In ${parent.trimEnd('/')}"
+        MaterialAlertDialogBuilder(this)
             .setTitle("New folder")
             .setView(form)
+            .setNegativeButton("Cancel", null)
             .setPositiveButton("Move") { _, _ ->
-                val folder = name.text.toString().trim().trim('/')
+                val folder = name.value.trim('/')
                 if (folder.isNotEmpty()) {
                     val dest = parent + folder + "/"
                     if (chosen.isNotEmpty()) moveFolders(chosen, dest, onDone) else move(items, dest)
@@ -1425,20 +1433,9 @@ class MainActivity : Activity() {
         private var current = initial
         private val showTask = Runnable {
             if (closed || isDestroyed || isFinishing) return@Runnable
-            val text = TextView(this@MainActivity).apply {
-                this.text = current
-                textSize = 15f
-                setPadding(dp(16), 0, 0, 0)
-            }
-            label = text
-            val row = LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(24), dp(20), dp(24), dp(20))
-                addView(ProgressBar(context))
-                addView(text)
-            }
-            dialog = AlertDialog.Builder(this@MainActivity)
+            val row = layoutInflater.inflate(R.layout.busy, root, false)
+            label = row.findViewById<TextView>(R.id.label).apply { text = current }
+            dialog = MaterialAlertDialogBuilder(this@MainActivity)
                 .setView(row)
                 .setCancelable(false)
                 .show()
@@ -1597,21 +1594,15 @@ class MainActivity : Activity() {
     }
 
     private fun renameFolder(folder: Folder, onDone: (() -> Unit)? = null) {
-        val input = EditText(this).apply {
-            setText(folder.name)
-            setSelection(text.length)
-            inputType = InputType.TYPE_CLASS_TEXT
-            setSingleLine()
-        }
-        AlertDialog.Builder(this)
+        val form = form()
+        val input = field(form, "Name", folder.name)
+        input.editText!!.setSelection(folder.name.length)
+        MaterialAlertDialogBuilder(this)
             .setTitle("Rename folder")
-            .setView(FrameLayout(this).apply {
-                setPadding(dp(20), dp(8), dp(20), 0)
-                addView(input)
-            })
+            .setView(form)
             .setNegativeButton("Cancel", null)
             .setPositiveButton("Rename") { _, _ ->
-                val newName = input.text.toString().trim().trim('/')
+                val newName = input.value.trim('/')
                 if (newName.isEmpty() || newName == folder.name || newName.contains('/')) return@setPositiveButton
                 val destBase = folder.parent + newName + "/"
                 performFolderMove(folder.path, destBase, record = true, onDone = onDone)
@@ -1829,7 +1820,7 @@ class MainActivity : Activity() {
                 else -> "Move ${items.size} items to the trash and delete $folder?"
             }
         }
-        AlertDialog.Builder(this)
+        MaterialAlertDialogBuilder(this)
             .setMessage(message)
             .setNegativeButton("Cancel", null)
             .setPositiveButton("Delete") { _, _ ->
@@ -1850,13 +1841,15 @@ class MainActivity : Activity() {
         return kept
     }
 
-    private fun toast(text: String) = Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
+    private fun toast(text: String) {
+        Snackbar.make(root, text, Snackbar.LENGTH_SHORT).setAnchorView(actions).show()
+    }
 
     // Screens
 
     private fun push(screen: Screen) {
         hideKeyboard()
-        activeGrid()?.mode?.finish()
+        activeGrid()?.clearSelection()
         val animate = stack.isNotEmpty()
         stack += screen
         show(if (animate) 1 else 0)
@@ -1872,21 +1865,26 @@ class MainActivity : Activity() {
             Lock.until = 0
             saveUnlock()
         }
-        if (stack.isEmpty()) finish() else show(-1)
+        if (stack.isEmpty()) return finish()
+        show(-1)
+        // The closed screen slides out over the one below.
+        holder.overlay.add(top.view)
+        top.view.animate().alpha(0f).translationX(top.view.translationX + dp(48)).setDuration(150)
+            .withEndAction { holder.overlay.remove(top.view) }.start()
     }
 
     private fun back() {
         val viewer = stack.lastOrNull()?.view as? Viewer
         if (viewer?.dismissInfo() == true) return
         val grid = activeGrid()
-        if (grid?.mode != null) return grid.mode!!.finish()
+        if (grid?.selecting == true) return grid.clearSelection()
         pop()
         closeRemoved()
     }
 
     /** Takes over back only when it should do something other than leave Veil. */
     private fun updateBack() {
-        val needed = stack.size > 1 || viewing || activeGrid()?.mode != null
+        val needed = stack.size > 1 || viewing || activeGrid()?.selecting == true
         if (needed == backRegistered) return
         if (needed) onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, backCallback)
         else onBackInvokedDispatcher.unregisterOnBackInvokedCallback(backCallback)
@@ -1900,72 +1898,167 @@ class MainActivity : Activity() {
         // A list that changed while off screen would otherwise first draw its old rows.
         grids(top.view).forEach { it.requestLayout() }
         top.view.animate().cancel()
-        when {
-            direction > 0 && top.view is Viewer -> {
-                top.view.alpha = 0f
-                top.view.scaleX = 0.94f
-                top.view.scaleY = 0.94f
-                top.view.translationY = 0f
-                top.view.animate()
-                    .alpha(1f).scaleX(1f).scaleY(1f)
-                    .setDuration(180).setInterpolator(DecelerateInterpolator()).start()
+        top.view.alpha = 1f
+        top.view.scaleX = 1f
+        top.view.scaleY = 1f
+        top.view.translationX = 0f
+        if (direction > 0) {
+            top.view.alpha = 0f
+            if (top.view is Viewer) {
+                top.view.scaleX = 0.9f
+                top.view.scaleY = 0.9f
+                top.view.spring(R.id.spring_scale_x, DynamicAnimation.SCALE_X, 1f)
+                top.view.spring(R.id.spring_scale_y, DynamicAnimation.SCALE_Y, 1f)
+            } else {
+                top.view.translationX = dp(96).toFloat()
+                top.view.spring(R.id.spring_x, DynamicAnimation.TRANSLATION_X, 0f)
             }
-            direction > 0 -> {
-                top.view.alpha = 0f
-                top.view.scaleX = 1f
-                top.view.scaleY = 1f
-                top.view.translationY = dp(16).toFloat()
-                top.view.animate()
-                    .alpha(1f).translationY(0f)
-                    .setDuration(160).setInterpolator(DecelerateInterpolator()).start()
-            }
-            direction < 0 -> {
-                top.view.alpha = 0.5f
-                top.view.scaleX = 1f
-                top.view.scaleY = 1f
-                top.view.translationY = 0f
-                top.view.animate()
-                    .alpha(1f)
-                    .setDuration(140).setInterpolator(DecelerateInterpolator()).start()
-            }
-            else -> {
-                top.view.alpha = 1f
-                top.view.scaleX = 1f
-                top.view.scaleY = 1f
-                top.view.translationY = 0f
-            }
+            top.view.animate().alpha(1f).setDuration(150).start()
         }
-        updatePickTitle(top)
-        val home = top.view as? Home
-        actionBar!!.apply {
-            customView = home?.tabs
-            setDisplayShowCustomEnabled(home != null)
-            setDisplayHomeAsUpEnabled(stack.size > 1)
-            show()
-        }
+        chrome = true
         window.insetsController?.show(WindowInsets.Type.systemBars())
-        scrim.visibility = if (top.view is Viewer) View.GONE else View.VISIBLE
         setRecentsScreenshotEnabled(stack.none { it.hidden })
-        updateBack()
+        refreshMenu()
         pad()
-        invalidateOptionsMenu()
         (top.view as? SearchScreen)?.onShown()
     }
 
-    private fun updatePickTitle(top: Screen = stack.last()) {
-        val bar = actionBar ?: return
-        val label = if (picking) {
-            when {
-                picked.isNotEmpty() -> "${picked.size} selected"
-                top.title != null -> top.title
-                pickMulti -> "Select items"
-                else -> "Select item"
+    /** Rebuilds the app bar and the floating toolbar for what's on the screen. */
+    fun refreshMenu() {
+        val top = stack.lastOrNull() ?: return
+        val overMedia = top.view is Viewer || top.view is VideoEditor
+        showToolbar(overMedia)
+        val grid = activeGrid()
+        val selecting = grid?.selecting == true
+        val custom = if (selecting) null else (top.view as? Home)?.tabs ?: (top.view as? SearchScreen)?.bar
+        val old = toolbar.getTag(R.id.title) as View?
+        if (old !== custom) {
+            old?.let(toolbar::removeView)
+            toolbar.setTag(R.id.title, custom)
+            if (custom != null) {
+                (custom.parent as? ViewGroup)?.removeView(custom)
+                toolbar.addView(custom, androidx.appcompat.widget.Toolbar.LayoutParams(if (custom === (top.view as? SearchScreen)?.bar) -1 else -2, -2))
             }
-        } else {
-            top.title
         }
-        bar.title = label
-        bar.setDisplayShowTitleEnabled(label != null)
+        toolbar.title = when {
+            selecting -> grid!!.selectedCount.toString()
+            custom != null -> null
+            !picking -> top.title
+            picked.isNotEmpty() -> "${picked.size} selected"
+            else -> top.title ?: if (pickMulti) "Select items" else "Select item"
+        }
+        toolbar.setTitleTextAppearance(toolbar.context, titleStyle)
+        toolbar.navigationIcon = when {
+            selecting -> toolbar.context.getDrawable(R.drawable.ic_close)
+            stack.size > 1 || viewing -> toolbar.context.getDrawable(R.drawable.ic_back)
+            else -> null
+        }
+        toolbar.navigationContentDescription = if (selecting) "Clear selection" else "Back"
+        toolbar.setNavigationOnClickListener { if (activeGrid()?.selecting == true) activeGrid()?.clearSelection() else pop() }
+        toolbar.menu.clear()
+        if (selecting) grid!!.fillMenu(toolbar.menu) else fillMenu(toolbar.menu)
+        toolbar.animate().alpha(if (chrome) 1f else 0f).setDuration(150)
+            .withStartAction { if (chrome) toolbar.visibility = View.VISIBLE }
+            .withEndAction { if (!chrome) toolbar.visibility = View.INVISIBLE }.start()
+        showActions(if (chrome) floatingActions() else emptyList(), overMedia, selecting)
+        (top.view as? Viewer)?.showControls(chrome)
+        updateBack()
+    }
+
+    private val titleStyle by lazy {
+        obtainStyledAttributes(intArrayOf(M.attr.textAppearanceTitleLargeEmphasized)).run { getResourceId(0, 0).also { recycle() } }
+    }
+
+    private fun showToolbar(dark: Boolean) {
+        if (::toolbar.isInitialized) {
+            if (toolbarDark == dark) return
+            (toolbar.getTag(R.id.title) as View?)?.let(toolbar::removeView)
+            root.removeView(toolbar)
+        }
+        toolbarDark = dark
+        val context = if (dark) this.dark else this
+        toolbar = LayoutInflater.from(context).inflate(R.layout.toolbar, root, false) as MaterialToolbar
+        if (dark) {
+            toolbar.background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(0xB0000000.toInt(), 0))
+        } else {
+            toolbar.setBackgroundColor(MaterialColors.compositeARGBWithAlpha(color(M.attr.colorSurface), 0xE6))
+        }
+        toolbar.setOnMenuItemClickListener { onMenu(it.itemId) }
+        root.addView(toolbar, 1)
+        layoutToolbar()
+        val light = !dark && MaterialColors.isColorLight(color(M.attr.colorSurface))
+        WindowCompat.getInsetsController(window, root).apply {
+            isAppearanceLightStatusBars = light
+            isAppearanceLightNavigationBars = light
+        }
+    }
+
+    private fun layoutToolbar() {
+        toolbar.setPadding(0, max(0, bars.top - dp(APP_BAR)), 0, 0)
+        toolbar.layoutParams.height = max(bars.top, dp(APP_BAR))
+        toolbar.requestLayout()
+    }
+
+    /** Swaps the floating toolbar for one with [list], sliding it in or out when it appears or goes away. */
+    private fun showActions(list: List<Action>, dark: Boolean, vibrant: Boolean) {
+        if (list == shownActions) return
+        val old = actions
+        val replaced = shownActions.isNotEmpty()
+        shownActions = list
+        actions = null
+        if (list.isEmpty()) {
+            old?.animate()?.translationY(dp(160).toFloat())?.setDuration(200)?.withEndAction { root.removeView(old) }?.start()
+            return
+        }
+        old?.let(root::removeView)
+        val inflater = LayoutInflater.from(if (dark) this.dark else this)
+        val bar = inflater.inflate(if (vibrant) R.layout.actions_vibrant else R.layout.actions, root, false) as FloatingToolbarLayout
+        val row = bar.findViewById<LinearLayout>(R.id.buttons)
+        for (action in list) {
+            val layout = if (action.icon == 0) R.layout.button else if (vibrant) R.layout.action_vibrant else R.layout.action
+            row.addView((inflater.inflate(layout, row, false) as MaterialButton).apply {
+                if (action.icon == 0) {
+                    text = action.label
+                } else {
+                    setIconResource(action.icon)
+                    contentDescription = action.label
+                    tooltipText = action.label
+                }
+                setOnClickListener { onMenu(action.id) }
+            })
+        }
+        root.addView(bar)
+        // It keeps clear of the navigation bar by itself, but only once it gets the insets.
+        bar.requestApplyInsets()
+        actions = bar
+        if (!replaced) {
+            bar.translationY = dp(160).toFloat()
+            bar.spring(R.id.spring_y, DynamicAnimation.TRANSLATION_Y, 0f)
+        }
+    }
+
+    private fun floatingActions(): List<Action> {
+        val view = stack.last().view
+        val grid = activeGrid()
+        return buildList {
+            when {
+                picking -> {
+                    val media = (view as? Viewer)?.media
+                    if (media != null && !pickMulti) add(Action(PICK_DONE, "Select"))
+                    if (media != null && pickMulti) add(Action(PICK_TOGGLE, if (media.id in picked) "Remove" else "Add"))
+                    if (pickMulti && picked.isNotEmpty()) add(Action(PICK_DONE, "Done (${picked.size})"))
+                }
+                grid?.selecting == true -> if (!grid.lifted) addAll(grid.actions())
+                view is Viewer && !view.infoOpen -> {
+                    add(Action(SHARE, "Share", R.drawable.ic_share))
+                    add(Action(EDIT, "Edit", R.drawable.ic_edit))
+                    if ((view.media?.id ?: -1) >= 0) {
+                        add(Action(MOVE, "Move", R.drawable.ic_move))
+                        add(Action(DELETE, "Delete", R.drawable.ic_delete))
+                    }
+                }
+            }
+        }
     }
 
     private fun togglePick(item: Media) {
@@ -1976,8 +2069,7 @@ class MainActivity : Activity() {
             }
             picked[item.id] = item
         }
-        updatePickTitle()
-        invalidateOptionsMenu()
+        refreshMenu()
         activeGrid()?.refresh()
     }
 
@@ -2010,20 +2102,14 @@ class MainActivity : Activity() {
     private fun pad() {
         val view = stack.lastOrNull()?.view ?: return
         if (view is Viewer) return
-        // In overlay mode the top inset already includes the action bar.
         val padded = (view as? Home)?.pages ?: listOf(view)
-        padded.forEach { it.setPadding(0, bars.top, 0, bars.bottom + dp(8)) }
+        padded.forEach { it.setPadding(0, bars.top, 0, bars.bottom + dp(if (activeGrid(it)?.selecting == true || picked.isNotEmpty()) 96 else 8)) }
     }
 
     fun toggleChrome() {
-        val bar = actionBar!!
-        if (bar.isShowing) {
-            bar.hide()
-            window.insetsController?.hide(WindowInsets.Type.statusBars())
-        } else {
-            bar.show()
-            window.insetsController?.show(WindowInsets.Type.statusBars())
-        }
+        chrome = !chrome
+        window.insetsController?.run { if (chrome) show(WindowInsets.Type.statusBars()) else hide(WindowInsets.Type.statusBars()) }
+        refreshMenu()
     }
 
     private fun openSearch() {
@@ -2036,50 +2122,16 @@ class MainActivity : Activity() {
         push(Screen(SearchScreen(secret), title = "Search", hidden = secret))
     }
 
-    override fun onCreateOptionsMenu(menu: Menu): Boolean {
-        val top = stack.lastOrNull() ?: return true
+    private fun fillMenu(menu: Menu) {
+        val top = stack.last()
         if (picking) {
-            when (val view = (top.view as? Home)?.grid ?: top.view) {
-                is Viewer -> {
-                    val m = view.media
-                    if (m != null) {
-                        if (pickMulti) {
-                            menu.add(0, PICK_TOGGLE, 0, if (m.id in picked) "Remove" else "Add")
-                                .setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
-                            if (picked.isNotEmpty()) {
-                                menu.add(0, PICK_DONE, 0, "Done (${picked.size})")
-                                    .setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
-                            }
-                        } else {
-                            menu.add(0, PICK_DONE, 0, "Select")
-                                .setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
-                        }
-                    }
-                }
-                is Grid -> {
-                    menu.add(0, SEARCH, 0, "Search").setIcon(R.drawable.ic_search).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
-                    if (pickMulti && picked.isNotEmpty()) {
-                        menu.add(0, PICK_DONE, 0, "Done (${picked.size})")
-                            .setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
-                    }
-                }
-                is SearchScreen -> {
-                    if (pickMulti && picked.isNotEmpty()) {
-                        menu.add(0, PICK_DONE, 0, "Done (${picked.size})")
-                            .setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
-                    }
-                }
+            if (activeGrid() != null && top.view !is SearchScreen) {
+                menu.add(0, SEARCH, 0, "Search").setIcon(R.drawable.ic_search).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
             }
-            return true
+            return
         }
         when (val view = (top.view as? Home)?.grid ?: top.view) {
             is Viewer -> {
-                menu.add(0, SHARE, 0, "Share").setIcon(R.drawable.ic_share).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
-                menu.add(0, EDIT, 0, "Edit").setIcon(R.drawable.ic_edit).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
-                if ((view.media?.id ?: -1) >= 0) {
-                    menu.add(0, MOVE, 0, "Move").setIcon(R.drawable.ic_move).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
-                    menu.add(0, DELETE, 0, "Delete").setIcon(R.drawable.ic_delete).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
-                }
                 if (!view.source.trashedOnly && view.media?.let { versions.has(it.id) } == true) {
                     menu.add(0, UNDO_EDIT, 0, "Undo edit").setIcon(R.drawable.ic_undo).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
                 }
@@ -2117,12 +2169,11 @@ class MainActivity : Activity() {
                 menu.add(0, SETTINGS, 0, "Settings")
             }
         }
-        return true
     }
 
-    override fun onOptionsItemSelected(item: MenuItem): Boolean {
-        when (item.itemId) {
-            android.R.id.home -> pop()
+    private fun onMenu(id: Int): Boolean {
+        activeGrid()?.takeIf { it.selecting }?.let { return true.also { _ -> it.act(id) } }
+        when (id) {
             SEARCH -> openSearch()
             PICK_TOGGLE -> (stack.lastOrNull()?.view as? Viewer)?.media?.let(::togglePick)
             VIDEO_SAVE -> (stack.lastOrNull()?.view as? VideoEditor)?.let { saveEditedVideo(it, replace = false) }
@@ -2146,7 +2197,7 @@ class MainActivity : Activity() {
             }
             PIN -> stack.last().folder?.let { folder ->
                 folderAction(PIN, folder)
-                invalidateOptionsMenu()
+                refreshMenu()
             }
             RENAME_FOLDER -> stack.last().folder?.let { folder ->
                 val screen = stack.last()
@@ -2160,7 +2211,7 @@ class MainActivity : Activity() {
                 val screen = stack.last()
                 delete(emptyList(), listOf(folder)) { if (stack.lastOrNull() === screen) pop() }
             }
-            SHARE, EDIT, MOVE, DELETE -> act(item.itemId, listOfNotNull((stack.last().view as? Viewer)?.media))
+            SHARE, EDIT, MOVE, DELETE -> act(id, listOfNotNull((stack.last().view as? Viewer)?.media))
             else -> return false
         }
         return true
@@ -2176,62 +2227,32 @@ class MainActivity : Activity() {
         private val pending = Runnable { runRemote(query) }
 
         val grid: Grid = Grid({ matches(query, includeHidden) }, null)
-        private val clearBtn: TextView
+        val bar: View = layoutInflater.inflate(R.layout.search, null)
+        private val clearBtn = bar.findViewById<View>(R.id.clear)
+        private val input = bar.findViewById<EditText>(R.id.input)
         private val status: TextView
-        private val input: EditText
 
         init {
             orientation = VERTICAL
-
-            val barBg = GradientDrawable().apply {
-                setColor(0xFF222222.toInt())
-                cornerRadius = dp(12).toFloat()
-            }
-            input = EditText(context).apply {
-                hint = "Search folders and photos"
-                setTextColor(Color.WHITE)
-                setHintTextColor(0x99FFFFFF.toInt())
-                background = null
-                setSingleLine()
-                inputType = InputType.TYPE_CLASS_TEXT
-                imeOptions = EditorInfo.IME_ACTION_SEARCH
-                setPadding(dp(14), dp(10), dp(8), dp(10))
-                setOnEditorActionListener { _, actionId, event ->
-                    if (actionId == EditorInfo.IME_ACTION_SEARCH || event?.keyCode == KeyEvent.KEYCODE_ENTER) {
-                        removeCallbacks(pending)
-                        hideKeyboard()
-                        if (query.isNotEmpty()) runRemote(query)
-                        true
-                    } else {
-                        false
-                    }
+            input.hint = "Search folders and photos"
+            input.setOnEditorActionListener { _, actionId, event ->
+                if (actionId == EditorInfo.IME_ACTION_SEARCH || event?.keyCode == KeyEvent.KEYCODE_ENTER) {
+                    removeCallbacks(pending)
+                    hideKeyboard()
+                    if (query.isNotEmpty()) runRemote(query)
+                    true
+                } else {
+                    false
                 }
             }
-            clearBtn = TextView(context).apply {
-                text = "✕"
-                textSize = 16f
-                setTextColor(0xCCFFFFFF.toInt())
-                gravity = Gravity.CENTER
-                setPadding(dp(12), dp(8), dp(14), dp(8))
-                visibility = GONE
-                setOnClickListener {
-                    input.setText("")
-                    focusInput()
-                }
+            clearBtn.setOnClickListener {
+                input.setText("")
+                focusInput()
             }
-            val bar = LinearLayout(context).apply {
-                orientation = HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                background = barBg
-                addView(input, LayoutParams(0, -2, 1f))
-                addView(clearBtn, LayoutParams(-2, -2))
-            }
-            addView(bar, LayoutParams(-1, -2).apply { setMargins(dp(12), dp(8), dp(12), dp(8)) })
-
             status = TextView(context).apply {
-                setTextColor(0x99FFFFFF.toInt())
-                textSize = 13f
-                setPadding(dp(16), dp(2), dp(16), dp(8))
+                setTextAppearance(M.style.TextAppearance_Material3_BodyMedium)
+                setTextColor(color(M.attr.colorOnSurfaceVariant))
+                setPadding(dp(16), dp(8), dp(16), dp(8))
                 visibility = GONE
             }
             addView(status, LayoutParams(-1, -2))
@@ -2327,28 +2348,40 @@ class MainActivity : Activity() {
 
     private fun settingsView() = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        if (!moduleEnabled) {
-            addView(TextView(context).apply {
-                text = "Enable Veil in Vector for MediaProvider, then reopen it."
-                setPadding(dp(16), dp(12), dp(16), dp(12))
-            })
+        val content = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(8), dp(16), 0)
         }
+        addView(content)
+        if (!moduleEnabled) layoutInflater.inflate(R.layout.warning, content)
         val immich = immich()
         for ((key, label, variation) in listOf(
             Triple(KEY_SERVER, "Immich server URL", InputType.TYPE_TEXT_VARIATION_URI),
             Triple(KEY_API_KEY, "Immich API key", InputType.TYPE_TEXT_VARIATION_PASSWORD),
         )) {
-            addView(EditText(context).apply {
-                hint = label
-                inputType = InputType.TYPE_CLASS_TEXT or variation
-                setText(immich.getProperty(key))
-                addTextChangedListener(object : TextWatcher {
-                    override fun afterTextChanged(s: Editable) = saveImmich(key, s.toString().trim())
-                    override fun beforeTextChanged(s: CharSequence, start: Int, count: Int, after: Int) {}
-                    override fun onTextChanged(s: CharSequence, start: Int, before: Int, count: Int) {}
-                })
-            }, LinearLayout.LayoutParams(-1, -2).apply { setMargins(dp(12), dp(8), dp(12), 0) })
+            field(content, label, immich.getProperty(key).orEmpty()).apply {
+                editText!!.inputType = InputType.TYPE_CLASS_TEXT or variation
+                if (key == KEY_API_KEY) endIconMode = TextInputLayout.END_ICON_PASSWORD_TOGGLE
+                editText!!.doAfterTextChanged { saveImmich(key, it.toString().trim()) }
+            }
         }
+    }
+
+    /** Adds a text field to [parent]. */
+    private fun field(parent: LinearLayout, label: String, value: String = ""): TextInputLayout {
+        val field = layoutInflater.inflate(R.layout.field, parent, false) as TextInputLayout
+        field.hint = label
+        field.editText!!.setText(value)
+        parent.addView(field)
+        return field
+    }
+
+    private val TextInputLayout.value get() = editText!!.text.toString().trim()
+
+    /** A dialog's content with a text field. */
+    private fun form() = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(24), dp(8), dp(24), 0)
     }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
@@ -2388,38 +2421,41 @@ class MainActivity : Activity() {
         private val only get() = if (main) null else if (pages[1].tiles.isEmpty()) 0 else if (pages[1].complete) 1 else null
         private var page = only ?: start
         val grid get() = pages[page]
-        private val labels = listOf(title, "Folders").mapIndexed { i, name ->
-            TextView(context).apply {
-                text = name
-                textSize = 18f
-                setTextColor(Color.WHITE)
-                gravity = Gravity.CENTER
-                maxWidth = dp(160)
-                isSingleLine = true
-                ellipsize = TextUtils.TruncateAt.END
-                setPadding(dp(12), 0, dp(12), 0)
-                setOnClickListener { settle(only ?: i) }
-            }
-        }
-        val tabs = LinearLayout(context).apply { labels.forEach { addView(it, LinearLayout.LayoutParams(-2, -1)) } }
+        val tabs: View = layoutInflater.inflate(R.layout.tabs, null)
+        private val group = tabs.findViewById<MaterialButtonToggleGroup>(R.id.group)
+        private val name = tabs.findViewById<TextView>(R.id.title)
+        private val buttons = listOf(R.id.media, R.id.folders)
 
         // The page at the left edge, fractional while swiping.
         private var position = page.toFloat()
         private var dragStart = 0f
         private var downX = 0f
         private var downY = 0f
-        private var settling: ValueAnimator? = null
+        private val offset = FloatValueHolder(position)
+        private val settling = SpringAnimation(offset).apply {
+            spring = springForce()
+            minimumVisibleChange = 0.001f
+            addUpdateListener { _, value, _ ->
+                position = value
+                place()
+            }
+        }
         private var velocity: VelocityTracker? = null
         private val slop = ViewConfiguration.get(context).scaledTouchSlop
         private val flingSpeed = dp(300)
 
         init {
             pages.forEach { addView(it) }
+            name.text = title
+            group.findViewById<MaterialButton>(R.id.media).text = title
+            group.check(buttons[page])
+            group.addOnButtonCheckedListener { _, id, checked -> if (checked && buttons[page] != id) settle(buttons.indexOf(id)) }
             showTabs()
         }
 
         private fun showTabs() {
-            labels[1].visibility = if (only != null) GONE else VISIBLE
+            group.visibility = if (only != null) GONE else VISIBLE
+            name.visibility = if (only != null) VISIBLE else GONE
             place()
         }
 
@@ -2439,7 +2475,6 @@ class MainActivity : Activity() {
             val distance = i - position
             view.translationX = distance * width
             view.visibility = if (abs(distance) < 1) VISIBLE else INVISIBLE
-            labels[i].alpha = if (only != null) 1f else 1 - 0.5f * abs(distance)
         }
 
         /** Whether there's a page to the right for 1, or to the left for -1. */
@@ -2447,22 +2482,17 @@ class MainActivity : Activity() {
 
         fun turn(direction: Int) = settle(page + direction)
 
-        private fun settle(target: Int) {
+        private fun settle(target: Int, speed: Float = 0f) {
             if (target != page) {
-                grid.mode?.finish()
+                grid.clearSelection()
                 page = target
-                invalidateOptionsMenu()
+                group.check(buttons[page])
+                refreshMenu()
+                pad()
             }
-            settling?.cancel()
-            settling = ValueAnimator.ofFloat(position, target.toFloat()).apply {
-                duration = 220
-                interpolator = DecelerateInterpolator()
-                addUpdateListener {
-                    position = it.animatedValue as Float
-                    place()
-                }
-                start()
-            }
+            offset.value = position
+            settling.setStartVelocity(-speed / max(width, 1))
+            settling.animateToFinalPosition(target.toFloat())
         }
 
         override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -2493,8 +2523,8 @@ class MainActivity : Activity() {
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = ev.x - downX
-                    if (only != null || grid.mode != null || abs(dx) < slop || abs(dx) < abs(ev.y - downY) * 1.5f) return false
-                    settling?.cancel()
+                    if (only != null || grid.selecting || abs(dx) < slop || abs(dx) < abs(ev.y - downY) * 1.5f) return false
+                    settling.cancel()
                     downX = ev.x
                     dragStart = position
                     return true
@@ -2514,7 +2544,7 @@ class MainActivity : Activity() {
                         computeCurrentVelocity(1000)
                         xVelocity
                     } ?: 0f
-                    settle(if (abs(speed) > flingSpeed) (if (speed < 0) 1 else 0) else position.roundToInt())
+                    settle(if (abs(speed) > flingSpeed) (if (speed < 0) 1 else 0) else position.roundToInt(), speed)
                 }
                 MotionEvent.ACTION_CANCEL -> settle(page)
             }
@@ -2597,7 +2627,7 @@ class MainActivity : Activity() {
                     stop()
                     cards.finish(dropped = path != null)
                     if (path != null) {
-                        for (screen in stack) activeGrid(screen.view)?.mode?.finish()
+                        for (screen in stack) activeGrid(screen.view)?.clearSelection()
                         if (folders.isEmpty()) move(media, path) else moveFolders(folders, path)
                     }
                 }
@@ -2682,11 +2712,7 @@ class MainActivity : Activity() {
             init {
                 place(view)
                 val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-                // Leaves out the selection's outline.
-                val foreground = view.foreground
-                view.foreground = null
-                view.draw(Canvas(bitmap))
-                view.foreground = foreground
+                ((view as? Tile)?.content ?: view).draw(Canvas(bitmap))
                 paint.shader = BitmapShader(bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
             }
 
@@ -2788,10 +2814,10 @@ class MainActivity : Activity() {
                 canvas.drawRoundRect(-border, -border, w + border, h + border, radius + border, radius + border, edge)
                 canvas.drawRoundRect(0f, 0f, w, h, radius, radius, card.paint)
                 if (behind == 0 && count > 1) {
-                    badge.color = getColor(android.R.color.system_accent1_200)
+                    badge.color = color(androidx.appcompat.R.attr.colorPrimary)
                     badge.alpha = (opacity * this.gathered).toInt()
                     canvas.drawCircle(w - dp(6), dp(6).toFloat(), dp(18).toFloat(), badge)
-                    badge.color = Color.BLACK
+                    badge.color = color(M.attr.colorOnPrimary)
                     badge.alpha = (opacity * this.gathered).toInt()
                     canvas.drawText(count.toString(), w - dp(6), dp(6) - (badge.ascent() + badge.descent()) / 2, badge)
                 }
@@ -2826,7 +2852,7 @@ class MainActivity : Activity() {
         var source = source
             set(value) {
                 field = value
-                mode?.finish()
+                clearSelection()
                 value?.let(::loadMore)
                 refresh()
             }
@@ -2840,7 +2866,8 @@ class MainActivity : Activity() {
         var complete = false
             private set
         private val selected = LinkedHashSet<Any>()
-        var mode: ActionMode? = null
+        val selecting get() = selected.isNotEmpty()
+        val selectedCount get() = selected.size
 
         /** The folder that a drag would drop into. */
         var dropPath: String? = null
@@ -2855,6 +2882,7 @@ class MainActivity : Activity() {
             set(value) {
                 field = value
                 tilesAdapter.notifyDataSetChanged()
+                refreshMenu()
             }
         private var anchor = -1
 
@@ -2893,10 +2921,10 @@ class MainActivity : Activity() {
             view.text = if (folder == null) line.title else SpannableStringBuilder(line.title).apply {
                 val start = length
                 append("  ${folder.count}  ›")
-                setSpan(ForegroundColorSpan(0xB3FFFFFF.toInt()), start, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                setSpan(ForegroundColorSpan(color(M.attr.colorOnSurfaceVariant)), start, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             }
             view.setCompoundDrawablesRelativeWithIntrinsicBounds(0, 0, if (folder != null && isPinned(folder.path)) R.drawable.ic_pin else 0, 0)
-            view.setBackgroundColor(if (folder != null && (folder.path == dropPath || key(folder) in selected)) 0xFF404040.toInt() else 0xE6000000.toInt())
+            view.setBackgroundColor(if (folder != null && (folder.path == dropPath || key(folder) in selected)) color(M.attr.colorPrimaryContainer) else headingColor)
             view.setOnClickListener { if (folder != null) click(folder) }
             view.setOnLongClickListener { folder == null || longClick(it, folder) }
         }
@@ -2911,8 +2939,9 @@ class MainActivity : Activity() {
             }
 
             init {
+                setPadding(dp(GAP), 0, dp(GAP), 0)
                 cells.forEachIndexed { i, cell ->
-                    addView(cell, LayoutParams(0, -2, 1f).apply { if (i > 0) leftMargin = dp(2) })
+                    addView(cell, LayoutParams(0, -2, 1f).apply { if (i > 0) leftMargin = dp(GAP) })
                 }
             }
 
@@ -2925,84 +2954,64 @@ class MainActivity : Activity() {
                     if (i >= line.count) return@forEachIndexed
                     cell.alpha = if (lifted && key(item(line.start + i)) in selected) 0.3f else 1f
                     when (val item = item(line.start + i)) {
-                        is Folder -> cell.bind(item.cover, label(item, item.name.lowercase() in ambiguous), item.path == dropPath || !picking && key(item) in selected, isPinned(item.path))
-                        is Media -> cell.bind(item, null, if (picking) item.id in picked else item.id in selected)
+                        is Folder -> cell.bind(item.cover, item, label(item, item.name.lowercase() in ambiguous), !picking && key(item) in selected, item.path == dropPath)
+                        is Media -> cell.bind(item, null, null, if (picking) item.id in picked else item.id in selected, false)
                     }
                 }
             }
         }
 
-        private val actions = object : ActionMode.Callback {
-            override fun onCreateActionMode(mode: ActionMode, menu: Menu) = true
-
-            override fun onPrepareActionMode(mode: ActionMode, menu: Menu): Boolean {
-                menu.clear()
-                if (source?.trashedOnly == true) {
-                    menu.add(0, RESTORE, 0, "Restore").setIcon(R.drawable.ic_undo).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
-                    menu.add(0, DELETE, 0, "Delete forever").setIcon(R.drawable.ic_delete).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
-                    menu.add(0, SELECT_ALL, 0, "Select all").setShowAsAction(MenuItem.SHOW_AS_ACTION_NEVER)
-                    return true
+        /** The buttons for the selection. */
+        fun actions() = buildList {
+            if (source?.trashedOnly == true) {
+                add(Action(RESTORE, "Restore", R.drawable.ic_restore))
+            } else if (chosenFolders().isEmpty()) {
+                add(Action(SHARE, "Share", R.drawable.ic_share))
+                add(Action(MOVE, "Move", R.drawable.ic_move))
+            } else {
+                if (chosenMedia().isEmpty()) add(Action(MOVE, "Move", R.drawable.ic_move))
+                soleFolder()?.let {
+                    if (canHide(it)) add(Action(HIDE, if (isHidden(it.path)) "Unhide" else "Hide", R.drawable.ic_hide))
+                    add(Action(PIN, if (isPinned(it.path)) "Unpin" else "Pin", R.drawable.ic_pin))
                 }
-                val folders = chosenFolders()
-                val media = chosenMedia()
-                if (folders.isEmpty()) {
-                    menu.add(0, SHARE, 0, "Share").setIcon(R.drawable.ic_share).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
-                    menu.add(0, MOVE, 0, "Move").setIcon(R.drawable.ic_move).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
-                } else {
-                    if (media.isEmpty()) {
-                        menu.add(0, MOVE, 0, "Move").setIcon(R.drawable.ic_move).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
-                    }
-                    if (folders.size == 1 && selected.size == 1) {
-                        val folder = folders[0]
-                        val pin = pinned.indexOfFirst { it.equals(folder.path, ignoreCase = true) }
-                        if (canHide(folder)) {
-                            menu.add(0, HIDE, 0, if (isHidden(folder.path)) "Unhide" else "Hide")
-                                .setIcon(R.drawable.ic_hide).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
-                        }
-                        menu.add(0, PIN, 0, if (pin >= 0) "Unpin" else "Pin")
-                            .setIcon(R.drawable.ic_pin).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
-                        if (pin > 0) menu.add(0, UP, 0, "Move up")
-                        if (pin >= 0 && pin < pinned.size - 1) menu.add(0, DOWN, 0, "Move down")
-                        menu.add(0, RENAME_FOLDER, 0, "Rename")
-                    }
-                }
-                menu.add(0, DELETE, 0, "Delete").setIcon(R.drawable.ic_delete).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
-                menu.add(0, SELECT_ALL, 0, "Select all").setShowAsAction(MenuItem.SHOW_AS_ACTION_NEVER)
-                return true
             }
+            add(Action(DELETE, if (source?.trashedOnly == true) "Delete forever" else "Delete", R.drawable.ic_delete))
+        }
 
-            override fun onActionItemClicked(mode: ActionMode, item: MenuItem): Boolean {
-                if (item.itemId == SELECT_ALL) {
-                    selectAll()
-                    return true
-                }
-                val media = chosenMedia()
-                val folders = chosenFolders()
-                if (source?.trashedOnly == true) {
-                    when (item.itemId) {
-                        RESTORE -> restoreFromTrash(media)
-                        DELETE -> deleteForever(media)
-                    }
-                    mode.finish()
-                    return true
-                }
-                when (item.itemId) {
-                    SHARE -> act(item.itemId, media)
-                    MOVE -> if (folders.isNotEmpty()) chooseFolder(emptyList(), folders) else chooseFolder(media)
-                    RENAME_FOLDER -> renameFolder(folders[0])
-                    DELETE -> delete(media, folders)
-                    else -> folderAction(item.itemId, folders[0])
-                }
-                mode.finish()
-                return true
+        fun fillMenu(menu: Menu) {
+            soleFolder()?.let { folder ->
+                val pin = pinned.indexOfFirst { it.equals(folder.path, ignoreCase = true) }
+                if (pin > 0) menu.add(0, UP, 0, "Move up")
+                if (pin >= 0 && pin < pinned.size - 1) menu.add(0, DOWN, 0, "Move down")
+                menu.add(0, RENAME_FOLDER, 0, "Rename")
             }
+            menu.add(0, SELECT_ALL, 0, "Select all")
+        }
 
-            override fun onDestroyActionMode(mode: ActionMode) {
-                this@Grid.mode = null
-                selected.clear()
-                updateBack()
-                tilesAdapter.notifyDataSetChanged()
+        /** The selected folder, when nothing else is. */
+        private fun soleFolder() = chosenFolders().singleOrNull()?.takeIf { selected.size == 1 }
+
+        /** Runs an action on the selection. */
+        fun act(action: Int) {
+            if (action == SELECT_ALL) return selectAll()
+            val media = chosenMedia()
+            val folders = chosenFolders()
+            when {
+                action == RESTORE -> restoreFromTrash(media)
+                action == DELETE && source?.trashedOnly == true -> deleteForever(media)
+                action == SHARE -> this@MainActivity.act(action, media)
+                action == MOVE -> if (folders.isNotEmpty()) chooseFolder(emptyList(), folders) else chooseFolder(media)
+                action == RENAME_FOLDER -> renameFolder(folders[0])
+                action == DELETE -> delete(media, folders)
+                else -> folderAction(action, folders[0])
             }
+            clearSelection()
+        }
+
+        fun clearSelection() {
+            if (!selecting) return
+            selected.clear()
+            update()
         }
 
         // Scrolls while a drag selection rests near the top or bottom edge.
@@ -3023,7 +3032,7 @@ class MainActivity : Activity() {
 
         init {
             divider = null
-            dividerHeight = dp(2)
+            dividerHeight = dp(GAP)
             clipToPadding = false
             isFastScrollEnabled = true
             adapter = tilesAdapter
@@ -3034,7 +3043,7 @@ class MainActivity : Activity() {
         private fun click(item: Any) {
             when {
                 picking && item is Media -> if (pickMulti) togglePick(item) else finishPick(listOf(item))
-                mode != null -> toggle(item)
+                selecting -> toggle(item)
                 item is Folder -> open(item)
                 item is Media -> view(item)
             }
@@ -3087,7 +3096,7 @@ class MainActivity : Activity() {
             }
         }
 
-        private fun column(x: Float) = (x * COLUMNS / width).toInt()
+        private fun column(x: Float) = ((x - dp(GAP) / 2f) * COLUMNS / (width - dp(GAP))).toInt().coerceIn(0, COLUMNS - 1)
 
         private fun view(media: Media) {
             val shown = source ?: groups.first { media in it.media }.let { group ->
@@ -3128,7 +3137,7 @@ class MainActivity : Activity() {
 
         /** Dragging on from a long press selects a range, and so does swiping sideways while selecting. */
         private fun startRange(ev: MotionEvent): Boolean {
-            if (mode == null || ev.actionMasked != MotionEvent.ACTION_MOVE) return false
+            if (!selecting || ev.actionMasked != MotionEvent.ACTION_MOVE) return false
             val dx = abs(ev.x - touchX)
             val dy = abs(ev.y - touchY)
             if (max(dx, dy) <= ViewConfiguration.get(context).scaledTouchSlop || !pressed && dx <= dy) return false
@@ -3178,16 +3187,8 @@ class MainActivity : Activity() {
         }
 
         private fun update() {
-            if (selected.isEmpty()) {
-                mode?.finish()
-            } else {
-                val current = mode ?: startActionMode(actions)?.also {
-                    mode = it
-                    updateBack()
-                }
-                current?.title = selected.size.toString()
-                current?.invalidate()
-            }
+            refreshMenu()
+            pad()
             tilesAdapter.notifyDataSetChanged()
         }
 
@@ -3282,7 +3283,7 @@ class MainActivity : Activity() {
         }
 
         private fun layoutFolders(path: String?) {
-            val tile = resources.displayMetrics.widthPixels / COLUMNS + dp(2)
+            val tile = (resources.displayMetrics.widthPixels - dp(GAP)) / COLUMNS
             val room = windowManager.currentWindowMetrics.bounds.height() - bars.top - bars.bottom - dp(8)
             fun tilesHeight(count: Int) = (count + COLUMNS - 1) / COLUMNS * tile
             fun groupHeight(count: Int) = dp(48) + tilesHeight(count)
@@ -3326,65 +3327,113 @@ class MainActivity : Activity() {
         DateTimeFormatter.ofPattern(android.text.format.DateFormat.getBestDateTimePattern(locale, "LLLLyyyy"), locale)
     }
 
+    private val headingColor by lazy { MaterialColors.compositeARGBWithAlpha(color(M.attr.colorSurface), 0xE6) }
+
     private fun heading() = TextView(this).apply {
-        textSize = 16f
-        typeface = Typeface.DEFAULT_BOLD
-        setTextColor(Color.WHITE)
-        setBackgroundColor(0xE6000000.toInt())
-        setPadding(dp(12), dp(14), dp(12), dp(10))
+        setTextAppearance(M.style.TextAppearance_Material3_TitleMedium_Emphasized)
+        setTextColor(color(M.attr.colorOnSurface))
+        setBackgroundColor(headingColor)
+        setPadding(dp(16), dp(14), dp(12), dp(10))
     }
 
     private inner class Tile : FrameLayout(this@MainActivity) {
-        private val selection = GradientDrawable().apply {
-            setColor(0x40FFFFFF)
-            setStroke(dp(3), getColor(android.R.color.system_accent1_200))
-        }
-        private val image = ImageView(context).apply { scaleType = ImageView.ScaleType.CENTER_CROP }
+        private val image = ImageView(context)
         private val label = TextView(context).apply {
+            setTextAppearance(M.style.TextAppearance_Material3_LabelLarge)
             setTextColor(Color.WHITE)
-            setPadding(dp(8), dp(16), dp(8), dp(6))
+            setPadding(dp(10), dp(20), dp(8), dp(8))
             background = GradientDrawable(GradientDrawable.Orientation.BOTTOM_TOP, intArrayOf(0xB0000000.toInt(), 0))
             maxLines = 3
         }
-        private val play = TextView(context).apply {
-            text = "▶"
-            setTextColor(Color.WHITE)
-            setShadowLayer(4f, 0f, 0f, Color.BLACK)
-            setPadding(dp(6), dp(4), dp(6), dp(4))
-        }
-        private val pinBadge = ImageView(context).apply {
-            setImageResource(R.drawable.ic_pin)
-            setPadding(dp(6), dp(6), dp(6), dp(6))
-            visibility = GONE
-        }
+        private val play = badge(R.drawable.ic_play, 0x80000000.toInt(), Color.WHITE)
+        private val pin = badge(R.drawable.ic_pin, color(M.attr.colorPrimaryContainer), color(M.attr.colorOnPrimaryContainer))
+        private val check = badge(R.drawable.ic_check, color(androidx.appcompat.R.attr.colorPrimary), color(M.attr.colorOnPrimary))
+        private val target = GradientDrawable().apply { setStroke(dp(3), color(androidx.appcompat.R.attr.colorPrimary)) }
         private val ripple = obtainStyledAttributes(intArrayOf(android.R.attr.selectableItemBackground)).run { getDrawable(0).also { recycle() } }
+        private var corner = 0f
+        private var bound: Any? = null
         private var media: Media? = null
         private var signal: CancellationSignal? = null
 
-        init {
-            setBackgroundColor(0xFF1A1A1A.toInt())
+        /** Everything but the selection mark, which shrinks when the tile is selected. */
+        val content = FrameLayout(context).apply {
+            clipToOutline = true
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) = outline.setRoundRect(0, 0, view.width, view.height, corner)
+            }
+            setBackgroundColor(color(M.attr.colorSurfaceContainerHigh))
             addView(image, LayoutParams(-1, -1))
             addView(label, LayoutParams(-1, -2, Gravity.BOTTOM))
-            addView(play, LayoutParams(-2, -2, Gravity.TOP or Gravity.END))
-            addView(pinBadge, LayoutParams(dp(28), dp(28), Gravity.TOP or Gravity.END))
+            addView(play, LayoutParams(dp(24), dp(24), Gravity.TOP or Gravity.END).apply { setMargins(0, dp(6), dp(6), 0) })
+            addView(pin, LayoutParams(dp(24), dp(24), Gravity.TOP or Gravity.END).apply { setMargins(0, dp(6), dp(6), 0) })
+        }
+
+        init {
+            addView(content, LayoutParams(-1, -1))
+            addView(check, LayoutParams(dp(24), dp(24)).apply { setMargins(dp(4), dp(4), 0, 0) })
+        }
+
+        private fun badge(icon: Int, fill: Int, tint: Int) = ImageView(context).apply {
+            setImageResource(icon)
+            imageTintList = ColorStateList.valueOf(tint)
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(fill)
+            }
         }
 
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) = super.onMeasure(widthMeasureSpec, widthMeasureSpec)
 
-        fun bind(item: Media?, text: CharSequence?, checked: Boolean, pinnedTile: Boolean = false) {
+        /** Shows [item], or [folder] with it as its cover, [checked] when selected and [aimed] while a drag would drop into it. */
+        fun bind(item: Media?, folder: Folder?, text: CharSequence?, checked: Boolean, aimed: Boolean) {
             label.text = text
             label.visibility = if (text == null) GONE else VISIBLE
-            play.visibility = if (text == null && item?.video == true) VISIBLE else GONE
-            pinBadge.visibility = if (text != null && pinnedTile) VISIBLE else GONE
-            foreground = if (checked) selection else ripple
-            if (item?.uri == media?.uri && item?.version == media?.version) return
+            play.visibility = if (folder == null && item?.video == true) VISIBLE else GONE
+            pin.visibility = if (folder != null && folder !== hiddenEntry && isPinned(folder.path)) VISIBLE else GONE
+            corner = dp(if (checked || aimed) 20 else if (folder != null) 16 else 8).toFloat()
+            content.invalidateOutline()
+            target.cornerRadius = corner
+            content.foreground = if (aimed) target else ripple
+            val scale = if (checked) 0.84f else if (aimed) 0.94f else 1f
+            val mark = if (checked) 1f else 0f
+            val key = folder?.path ?: item?.id
+            if (key == bound && isAttachedToWindow) {
+                content.spring(R.id.spring_scale_x, DynamicAnimation.SCALE_X, scale)
+                content.spring(R.id.spring_scale_y, DynamicAnimation.SCALE_Y, scale)
+                check.spring(R.id.spring_scale_x, DynamicAnimation.SCALE_X, mark)
+                check.spring(R.id.spring_scale_y, DynamicAnimation.SCALE_Y, mark)
+            } else {
+                for (view in listOf(content, check)) {
+                    view.stopSpring(R.id.spring_scale_x)
+                    view.stopSpring(R.id.spring_scale_y)
+                }
+                content.scaleX = scale
+                content.scaleY = scale
+                check.scaleX = mark
+                check.scaleY = mark
+            }
+            bound = key
+            if (item == null) {
+                signal?.cancel()
+                media = null
+                image.animate().cancel()
+                image.alpha = 1f
+                image.scaleType = ImageView.ScaleType.CENTER
+                image.imageTintList = ColorStateList.valueOf(color(M.attr.colorOnSurfaceVariant))
+                image.setImageResource(if (folder === hiddenEntry) R.drawable.ic_lock else R.drawable.ic_folder)
+                return
+            }
+            if (item.uri == media?.uri && item.version == media?.version) return
             media = item
             signal?.cancel()
             image.animate().cancel()
-            val cached = item?.let { thumbs.get(it.version) }
+            image.scaleType = ImageView.ScaleType.CENTER_CROP
+            image.imageTintList = null
+            val cached = thumbs.get(item.version)
             image.alpha = 1f
             image.setImageBitmap(cached)
-            if (item == null || cached != null) return
+            if (cached != null) return
             val s = CancellationSignal().also { signal = it }
             if (isDestroyed || thumbIo.isShutdown) return
             try { thumbIo.execute {
