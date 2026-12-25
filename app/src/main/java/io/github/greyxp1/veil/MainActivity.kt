@@ -515,6 +515,9 @@ class MainActivity : Activity() {
 
     private fun isHidden(path: String) = hidden.any { path.isUnder(it) }
 
+    /** Whether [folder] can be hidden or unhidden by itself, without a hidden folder around it. */
+    private fun canHide(folder: Folder) = hidden.none { folder.path.isUnder(it) && !it.equals(folder.path, ignoreCase = true) }
+
     private fun isPinned(path: String) = pinned.any { it.equals(path, ignoreCase = true) }
 
     /** Pinned folders first in pin order, then the rest by their newest item, with empty folders last. */
@@ -2094,6 +2097,7 @@ class MainActivity : Activity() {
                     if (top.parent != null && (top.folder != null || (top.view as Home).grid.source == null)) menu.add(0, NEW_FOLDER, 0, "New folder")
                     top.folder?.let { folder ->
                         menu.add(0, PIN, 0, if (isPinned(folder.path)) "Unpin folder" else "Pin folder")
+                        if (canHide(folder)) menu.add(0, HIDE, 0, if (isHidden(folder.path)) "Unhide folder" else "Hide folder")
                         menu.add(0, RENAME_FOLDER, 0, "Rename folder")
                         menu.add(0, MOVE_FOLDER, 0, "Move folder")
                         menu.add(0, DELETE_FOLDER, 0, "Delete folder")
@@ -2136,6 +2140,10 @@ class MainActivity : Activity() {
             EMPTY_TRASH -> activeGrid()?.source?.let(::emptyTrash)
             SELECT_ALL -> activeGrid()?.selectAll()
             NEW_FOLDER -> stack.last().parent?.let(::createFolder)
+            HIDE -> stack.last().folder?.let { folder ->
+                pop()
+                folderAction(HIDE, folder)
+            }
             PIN -> stack.last().folder?.let { folder ->
                 folderAction(PIN, folder)
                 invalidateOptionsMenu()
@@ -2947,7 +2955,7 @@ class MainActivity : Activity() {
                     if (folders.size == 1 && selected.size == 1) {
                         val folder = folders[0]
                         val pin = pinned.indexOfFirst { it.equals(folder.path, ignoreCase = true) }
-                        if (hidden.none { folder.path.isUnder(it) && !it.equals(folder.path, ignoreCase = true) }) {
+                        if (canHide(folder)) {
                             menu.add(0, HIDE, 0, if (isHidden(folder.path)) "Unhide" else "Hide")
                                 .setIcon(R.drawable.ic_hide).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
                         }
