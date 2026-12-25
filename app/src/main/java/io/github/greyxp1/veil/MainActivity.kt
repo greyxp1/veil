@@ -1,5 +1,7 @@
 package io.github.greyxp1.veil
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.AlertDialog
@@ -9,7 +11,9 @@ import android.app.TimePickerDialog
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.IntentFilter
+import android.graphics.BitmapShader
 import android.graphics.Canvas
+import android.graphics.Shader
 import android.graphics.Typeface
 import android.hardware.biometrics.BiometricManager
 import android.hardware.biometrics.BiometricPrompt
@@ -2550,9 +2554,14 @@ class MainActivity : Activity() {
             }
         }
 
-        fun start(view: View) {
+        private lateinit var cards: Cards
+
+        /** Picks up the selection of [grid] at [view], with the finger at a point in the window. */
+        fun start(grid: Grid, view: View, fingerX: Float, fingerY: Float) {
             holder.setOnDragListener(this)
-            if (!holder.startDragAndDrop(null, Shadow(view, media.size + folders.size), null, 0)) holder.setOnDragListener(null)
+            if (!holder.startDragAndDrop(null, NoShadow(), null, 0)) return holder.setOnDragListener(null)
+            cards = Cards(grid, view, media.size + folders.size, fingerX, fingerY)
+            grid.lifted = true
         }
 
         override fun onDrag(v: View, event: DragEvent): Boolean {
@@ -2564,6 +2573,8 @@ class MainActivity : Activity() {
                     }
                     x = event.x
                     y = event.y
+                    val origin = IntArray(2).also(holder::getLocationInWindow)
+                    cards.follow(x + origin[0], y + origin[1])
                     if (abs(x - startX) + abs(y - startY) > dp(24)) moved = true
                     if (moved) update()
                 }
@@ -2571,6 +2582,7 @@ class MainActivity : Activity() {
                 DragEvent.ACTION_DROP -> {
                     val path = target
                     stop()
+                    cards.finish(dropped = path != null)
                     if (path != null) {
                         for (screen in stack) activeGrid(screen.view)?.mode?.finish()
                         if (folders.isEmpty()) move(media, path) else moveFolders(folders, path)
@@ -2578,6 +2590,7 @@ class MainActivity : Activity() {
                 }
                 DragEvent.ACTION_DRAG_ENDED -> {
                     stop()
+                    cards.finish(dropped = false)
                     holder.setOnDragListener(null)
                 }
             }
@@ -2632,28 +2645,145 @@ class MainActivity : Activity() {
         }
     }
 
-    /** The tile a drag started on, above the finger, with the number of dragged items. */
-    private inner class Shadow(view: View, private val count: Int) : View.DragShadowBuilder(view) {
-        override fun onProvideShadowMetrics(size: Point, touch: Point) {
-            super.onProvideShadowMetrics(size, touch)
-            touch.set(size.x / 2, size.y * 3 / 4)
+    /** Replaces the system's drag image, which can't be animated, with [Cards]. */
+    private class NoShadow : View.DragShadowBuilder() {
+        override fun onProvideShadowMetrics(size: Point, touch: Point) = size.set(1, 1)
+        override fun onDrawShadow(canvas: Canvas) {}
+    }
+
+    /**
+     * The selection of [grid] gathering from its places into a stack of cards on the finger, with the [held] one in the
+     * middle on top and the [count] of dragged items.
+     */
+    private inner class Cards(private val grid: Grid, held: View, private val count: Int, private var x: Float, private var y: Float) : View(this@MainActivity) {
+        private inner class Card(val key: Any, view: View) {
+            val width = if (view is TextView) min(view.width, view.layout.getLineWidth(0).toInt() + view.totalPaddingLeft + view.totalPaddingRight) else view.width
+            val height = view.height
+            var x = 0f
+            var y = 0f
+
+            // Whether it fades out where it is, without a place to return to.
+            var lost = false
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+
+            init {
+                place(view)
+                val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                // Leaves out the selection's outline.
+                val foreground = view.foreground
+                view.foreground = null
+                view.draw(Canvas(bitmap))
+                view.foreground = foreground
+                paint.shader = BitmapShader(bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+            }
+
+            fun place(view: View) {
+                val corner = IntArray(2).also(view::getLocationInWindow)
+                x = corner[0] + width / 2f
+                y = corner[1] + height / 2f
+            }
         }
 
-        override fun onDrawShadow(canvas: Canvas) {
-            super.onDrawShadow(canvas)
-            if (count < 2) return
-            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = getColor(android.R.color.system_accent1_200)
-                textSize = dp(14).toFloat()
-                textAlign = Paint.Align.CENTER
-                typeface = Typeface.DEFAULT_BOLD
+        private val cards = grid.selectedViews().entries.sortedBy { it.value === held }.map { (key, view) -> Card(key, view) }
+        private val overlay = (window.decorView as ViewGroup).overlay
+        private val radius = dp(10).toFloat()
+        private val edge = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            setShadowLayer(dp(6).toFloat(), 0f, dp(2).toFloat(), 0x80000000.toInt())
+        }
+        private val badge = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            textSize = dp(18).toFloat()
+            textAlign = Paint.Align.CENTER
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        private var gathered = 0f
+        private var size = 1f
+        private var finished = false
+        private val gather = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 400
+            addUpdateListener {
+                gathered = it.animatedValue as Float
+                invalidate()
             }
-            val radius = dp(16).toFloat()
-            val x = view.width - radius - dp(4)
-            val y = radius + dp(4)
-            canvas.drawCircle(x, y, radius, paint)
-            paint.color = Color.BLACK
-            canvas.drawText(count.toString(), x, y - (paint.ascent() + paint.descent()) / 2, paint)
+        }
+
+        init {
+            layout(0, 0, window.decorView.width, window.decorView.height)
+            overlay.add(this)
+            gather.start()
+        }
+
+        fun follow(x: Float, y: Float) {
+            this.x = x
+            this.y = y
+            invalidate()
+        }
+
+        /** Shrinks the cards into the folder they were [dropped] on, or returns them to their places that are still on the screen. */
+        fun finish(dropped: Boolean) {
+            if (finished) return
+            finished = true
+            gather.cancel()
+            if (dropped) {
+                grid.lifted = false
+            } else {
+                val views = if (grid === activeGrid()) grid.selectedViews() else emptyMap()
+                for (card in cards) views[card.key]?.let(card::place) ?: run { card.lost = true }
+            }
+            val start = gathered
+            ValueAnimator.ofFloat(1f, 0f).apply {
+                duration = if (dropped) 200 else 350
+                addUpdateListener {
+                    size = it.animatedValue as Float
+                    if (dropped) alpha = size else gathered = start * size
+                    invalidate()
+                }
+                addListener(object : AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: Animator) {
+                        overlay.remove(this@Cards)
+                        grid.lifted = false
+                    }
+                })
+                start()
+            }
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            if (finished && alpha < 1) canvas.scale(size, size, x, y)
+            val depth = min(cards.lastIndex, 7)
+            val spacing = if (depth > 0) min(dp(14), dp(40) / ((depth + 1) / 2)) else 0
+            val border = dp(2) * gathered
+            cards.forEachIndexed { i, card ->
+                // Cards go behind the top one, left and right in turn, and those beyond the stack disappear behind it.
+                val behind = cards.lastIndex - i
+                val hidden = behind > depth
+                if (hidden && gathered == 1f) return@forEachIndexed
+                val side = if (hidden) 0 else (behind + 1) / 2 * (if (behind % 2 == 1) -1 else 1)
+                val opacity = ((if (card.lost && finished) size else if (hidden) 1 - gathered else 1f) * 255).toInt()
+                // Lost cards stay with the finger.
+                val gathered = if (card.lost) 1f else gathered
+                val scale = 1 - 0.3f * gathered
+                canvas.save()
+                canvas.translate(card.x + (x + side * spacing - card.x) * gathered, card.y + (y - card.y) * gathered)
+                canvas.rotate(side * 5f * gathered)
+                canvas.scale(scale, scale)
+                canvas.translate(-card.width / 2f, -card.height / 2f)
+                val w = card.width.toFloat()
+                val h = card.height.toFloat()
+                edge.alpha = opacity
+                card.paint.alpha = opacity
+                canvas.drawRoundRect(-border, -border, w + border, h + border, radius + border, radius + border, edge)
+                canvas.drawRoundRect(0f, 0f, w, h, radius, radius, card.paint)
+                if (behind == 0 && count > 1) {
+                    badge.color = getColor(android.R.color.system_accent1_200)
+                    badge.alpha = (opacity * this.gathered).toInt()
+                    canvas.drawCircle(w - dp(6), dp(6).toFloat(), dp(18).toFloat(), badge)
+                    badge.color = Color.BLACK
+                    badge.alpha = (opacity * this.gathered).toInt()
+                    canvas.drawText(count.toString(), w - dp(6), dp(6) - (badge.ascent() + badge.descent()) / 2, badge)
+                }
+                canvas.restore()
+            }
         }
     }
 
@@ -2703,6 +2833,13 @@ class MainActivity : Activity() {
         var dropPath: String? = null
             set(value) {
                 if (field == value) return
+                field = value
+                tilesAdapter.notifyDataSetChanged()
+            }
+
+        /** Whether the selection is being dragged, which dims its tiles. */
+        var lifted = false
+            set(value) {
                 field = value
                 tilesAdapter.notifyDataSetChanged()
             }
@@ -2766,11 +2903,14 @@ class MainActivity : Activity() {
                 }
             }
 
+            fun cells() = cells.take(line.count).mapIndexed { i, cell -> item(line.start + i) to cell }
+
             fun bind(line: Line) {
                 this.line = line
                 cells.forEachIndexed { i, cell ->
                     cell.visibility = if (i < line.count) VISIBLE else INVISIBLE
                     if (i >= line.count) return@forEachIndexed
+                    cell.alpha = if (lifted && key(item(line.start + i)) in selected) 0.3f else 1f
                     when (val item = item(line.start + i)) {
                         is Folder -> cell.bind(item.cover, label(item, item.name.lowercase() in ambiguous), item.path == dropPath || !picking && key(item) in selected, isPinned(item.path))
                         is Media -> cell.bind(item, null, if (picking) item.id in picked else item.id in selected)
@@ -2902,12 +3042,25 @@ class MainActivity : Activity() {
             if (!selected.add(key(item) ?: return true)) {
                 val media = chosenMedia()
                 val folders = chosenFolders()
-                if (source?.trashedOnly != true && media.isEmpty() != folders.isEmpty()) Drag(media, folders).start(view)
+                if (source?.trashedOnly != true && media.isEmpty() != folders.isEmpty()) {
+                    val origin = IntArray(2).also(::getLocationInWindow)
+                    Drag(media, folders).start(this, view, origin[0] + touchX, origin[1] + touchY)
+                }
                 return true
             }
             pressed = true
             update()
             return true
+        }
+
+        /** The tiles and headings of the selection that are on the screen. */
+        fun selectedViews(): Map<Any, View> = buildMap {
+            for (i in 0 until childCount) {
+                val view = getChildAt(i)
+                if (view is Row) view.cells().forEach { (item, cell) -> key(item)?.let { put(it, cell) } }
+                else lines[firstVisiblePosition + i].folder?.let(::key)?.let { put(it, view) }
+            }
+            keys.retainAll(selected)
         }
 
         /** The folder at a point while dragging: its path, and the folder itself on its tile or heading. */
