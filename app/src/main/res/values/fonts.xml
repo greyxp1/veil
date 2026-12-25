@@ -1,6 +1,5 @@
-<!-- Pixel's own fonts in place of Roboto, which other phones fall back to, and app bar buttons without capitals. -->
+<!-- Pixel's own fonts in place of Roboto, which other phones fall back to. -->
 <resources xmlns:tools="http://schemas.android.com/tools" tools:override="true">
-    <bool name="abc_config_actionMenuItemAllCaps">false</bool>
     <string name="m3_ref_typeface_brand_regular" translatable="false">google-sans</string>
     <string name="m3_ref_typeface_brand_medium" translatable="false">google-sans-medium</string>
     <string name="m3_ref_typeface_plain_regular" translatable="false">google-sans-text</string>

@@ -130,6 +130,9 @@ private const val COLUMNS = 4
 /** The space around tiles, in dp. */
 private const val GAP = 4
 
+/** How long a message offers to undo something. */
+private const val UNDO_MS = 5000
+
 /** The height of the app bar, in dp. */
 private const val APP_BAR = 64
 
@@ -666,7 +669,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun openTrash() {
         val src = Source(MEDIA, trashedOnly = true)
-        push(Screen(Grid({ emptyList() }, src), "Trash"))
+        push(Screen(Grid({ emptyList() }, src, empty = "Trash is empty"), "Trash"))
     }
 
     private fun restoreFromTrash(items: List<Media>) {
@@ -685,7 +688,7 @@ class MainActivity : AppCompatActivity() {
     private fun deleteForever(items: List<Media>) {
         if (items.isEmpty()) return
         MaterialAlertDialogBuilder(this)
-            .setMessage(if (items.size == 1) "Permanently delete 1 item?" else "Permanently delete ${items.size} items?")
+            .setMessage("Permanently delete ${count(items.size)}?")
             .setNegativeButton("Cancel", null)
             .setPositiveButton("Delete") { _, _ ->
                 val ids = items.mapTo(HashSet()) { it.id }
@@ -876,7 +879,7 @@ class MainActivity : AppCompatActivity() {
                         source.items += fresh
                     }
                     source.finished(fresh ?: source.items, limit)
-                    if (!same) changed()
+                    if (!same) changed() else activeGrid()?.invalidate()
                     loadMore(source)
                 }
             }
@@ -1131,7 +1134,7 @@ class MainActivity : AppCompatActivity() {
 
         val entries = ArrayList<Pair<String, String>>()
         if (displayName.isNotEmpty()) entries += "Name" to displayName
-        if (media.path.isNotEmpty()) entries += "Path" to (media.path + displayName)
+        if (media.path.isNotEmpty()) entries += "Folder" to media.path.trimEnd('/')
         if (taken > 0) entries += "Date" to DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(taken))
         if (width > 0 && height > 0) {
             val mp = (width.toLong() * height.toLong()) / 1_000_000.0
@@ -1282,11 +1285,13 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun recordUndo(label: String, undo: () -> Unit, redo: () -> Unit) {
+    /** Offers to undo what [message] says happened, right away and later from the menu under [label]. */
+    private fun recordUndo(label: String, message: String, undo: () -> Unit, redo: () -> Unit) {
         undoStack += UndoEntry(label, undo, redo)
         if (undoStack.size > 20) undoStack.removeAt(0)
         redoStack.clear()
         refreshMenu()
+        toast(message, "Undo", ::doUndo)
     }
 
     private fun doUndo() {
@@ -1294,7 +1299,7 @@ class MainActivity : AppCompatActivity() {
         redoStack += entry
         refreshMenu()
         entry.undo()
-        toast("Undid ${entry.label}")
+        toast("Undid ${entry.label}", "Redo", ::doRedo)
     }
 
     private fun doRedo() {
@@ -1302,7 +1307,7 @@ class MainActivity : AppCompatActivity() {
         undoStack += entry
         refreshMenu()
         entry.redo()
-        toast("Redid ${entry.label}")
+        toast("Redid ${entry.label}", "Undo", ::doUndo)
     }
 
     private fun hiddenRootPath() = folders.values
@@ -1550,6 +1555,7 @@ class MainActivity : AppCompatActivity() {
                     val pairs = movedMap.toList()
                     recordUndo(
                         "move",
+                        if (pairs.size == 1) "Moved folder" else "Moved ${pairs.size} folders",
                         undo = { performBatchFolderMove(pairs.map { it.second to it.first }) },
                         redo = { performBatchFolderMove(pairs) },
                     )
@@ -1630,7 +1636,7 @@ class MainActivity : AppCompatActivity() {
                 if (failed == 0) {
                     updateFolderPrefs(listOf(oldPath to newPath))
                     if (record) {
-                        recordUndo("rename", { performFolderMove(newPath, oldPath) }, { performFolderMove(oldPath, newPath) })
+                        recordUndo("rename", "Renamed folder", { performFolderMove(newPath, oldPath) }, { performFolderMove(oldPath, newPath) })
                     }
                 } else {
                     toast("Couldn't move some files")
@@ -1728,10 +1734,10 @@ class MainActivity : AppCompatActivity() {
             busy.dismiss()
             runOnUiThread {
                 if (isDestroyed) return@runOnUiThread
-                if (failed > 0) toast("Couldn't move some files")
                 if (record && (movedFiles.isNotEmpty() || movedUris.isNotEmpty())) {
                     recordUndo(
                         "move",
+                        "Moved ${count(movedFiles.size + movedUris.size)} to ${Folder(path).name}",
                         undo = {
                             if (movedFiles.isNotEmpty()) moveFilesByPath(movedFiles.map { it.second to it.first })
                             if (movedUris.isNotEmpty()) Ops.run {
@@ -1754,6 +1760,7 @@ class MainActivity : AppCompatActivity() {
                         },
                     )
                 }
+                if (failed > 0) toast("Couldn't move some files")
                 reload()
             }
         }
@@ -1799,7 +1806,7 @@ class MainActivity : AppCompatActivity() {
                                 runOnUiThread { if (!isDestroyed) reload() }
                             }
                         }
-                        recordUndo("delete", restore, retrash)
+                        recordUndo("delete", "Moved ${count(trashedUris.size)} to the trash", restore, retrash)
                     }
                     when {
                         trashedUris.size < items.size -> toast("Couldn't delete some files")
@@ -1810,24 +1817,19 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
-        val message = if (chosen.isEmpty()) {
-            if (items.size == 1) "Move this item to the trash?" else "Move ${items.size} items to the trash?"
-        } else {
-            val folder = if (chosen.size == 1) "the folder" else "the folders"
-            when (items.size) {
-                0 -> "Delete ${if (chosen.size == 1) "the empty folder" else "the empty folders"}?"
-                1 -> "Move 1 item to the trash and delete $folder?"
-                else -> "Move ${items.size} items to the trash and delete $folder?"
-            }
+        val confirmed = {
+            animateOut()
+            hide()
+            run()
         }
+        // Undo brings media back, but not the folders.
+        if (chosen.isEmpty()) return confirmed()
+        val folder = if (chosen.size == 1) "the folder" else "the folders"
+        val message = if (items.isEmpty()) "Delete $folder?" else "Move ${count(items.size)} to the trash and delete $folder?"
         MaterialAlertDialogBuilder(this)
             .setMessage(message)
             .setNegativeButton("Cancel", null)
-            .setPositiveButton("Delete") { _, _ ->
-                animateOut()
-                hide()
-                run()
-            }
+            .setPositiveButton("Delete") { _, _ -> confirmed() }
             .show()
     }
 
@@ -1841,9 +1843,12 @@ class MainActivity : AppCompatActivity() {
         return kept
     }
 
-    private fun toast(text: String) {
-        Snackbar.make(root, text, Snackbar.LENGTH_SHORT).setAnchorView(actions).show()
+    private fun toast(text: String, action: String? = null, run: () -> Unit = {}) {
+        Snackbar.make(root, text, if (action == null) Snackbar.LENGTH_SHORT else UNDO_MS).setAnchorView(actions)
+            .setAction(action) { run() }.show()
     }
+
+    private fun count(items: Int) = if (items == 1) "1 item" else "$items items"
 
     // Screens
 
@@ -1941,7 +1946,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         toolbar.title = when {
-            selecting -> grid!!.selectedCount.toString()
+            selecting -> "${grid!!.selectedCount} selected"
             custom != null -> null
             !picking -> top.title
             picked.isNotEmpty() -> "${picked.size} selected"
@@ -2137,38 +2142,36 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             is Grid -> {
-                if (view.source?.trashedOnly != true) {
-                    menu.add(0, SEARCH, 0, "Search").setIcon(R.drawable.ic_search).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
-                }
-                if (undoStack.isNotEmpty()) menu.add(0, UNDO, 0, "Undo").setIcon(R.drawable.ic_undo).setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM)
-                if (redoStack.isNotEmpty()) menu.add(0, REDO, 0, "Redo").setIcon(R.drawable.ic_redo).setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM)
-                menu.add(0, SELECT_ALL, 0, "Select all")
                 if (view.source?.trashedOnly == true) {
-                    menu.add(0, EMPTY_TRASH, 0, "Empty trash")
-                } else {
-                    if (top.parent != null && (top.folder != null || (top.view as Home).grid.source == null)) menu.add(0, NEW_FOLDER, 0, "New folder")
-                    top.folder?.let { folder ->
-                        menu.add(0, PIN, 0, if (isPinned(folder.path)) "Unpin folder" else "Pin folder")
-                        if (canHide(folder)) menu.add(0, HIDE, 0, if (isHidden(folder.path)) "Unhide folder" else "Hide folder")
-                        menu.add(0, RENAME_FOLDER, 0, "Rename folder")
-                        menu.add(0, MOVE_FOLDER, 0, "Move folder")
-                        menu.add(0, DELETE_FOLDER, 0, "Delete folder")
-                    }
-                    menu.add(0, TRASH, 0, "Trash")
+                    menu.add(0, EMPTY_TRASH, 0, "Empty trash").setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
+                    return
                 }
-                menu.add(0, SETTINGS, 0, "Settings")
+                menu.add(0, SEARCH, 0, "Search").setIcon(R.drawable.ic_search).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
+                addUndo(menu)
+                if (top.parent != null && (top.folder != null || view.source == null)) menu.add(0, NEW_FOLDER, 0, "New folder")
+                top.folder?.let { folder ->
+                    menu.add(0, PIN, 0, if (isPinned(folder.path)) "Unpin folder" else "Pin folder")
+                    if (canHide(folder)) menu.add(0, HIDE, 0, if (isHidden(folder.path)) "Unhide folder" else "Hide folder")
+                    menu.add(0, RENAME_FOLDER, 0, "Rename folder")
+                    menu.add(0, MOVE_FOLDER, 0, "Move folder")
+                    menu.add(0, DELETE_FOLDER, 0, "Delete folder")
+                }
+                if (stack.size == 1) {
+                    menu.add(0, TRASH, 0, "Trash")
+                    menu.add(0, SETTINGS, 0, "Settings")
+                }
             }
             is VideoEditor -> {
                 menu.add(0, VIDEO_SAVE, 0, "Save").setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
                 if (view.media.path.isNotEmpty()) menu.add(0, VIDEO_REPLACE, 0, "Replace original")
             }
-            is SearchScreen -> {
-                if (undoStack.isNotEmpty()) menu.add(0, UNDO, 0, "Undo").setIcon(R.drawable.ic_undo).setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM)
-                if (redoStack.isNotEmpty()) menu.add(0, REDO, 0, "Redo").setIcon(R.drawable.ic_redo).setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM)
-                menu.add(0, SELECT_ALL, 0, "Select all")
-                menu.add(0, SETTINGS, 0, "Settings")
-            }
+            is SearchScreen -> addUndo(menu)
         }
+    }
+
+    private fun addUndo(menu: Menu) {
+        undoStack.lastOrNull()?.let { menu.add(0, UNDO, 0, "Undo ${it.label}") }
+        redoStack.lastOrNull()?.let { menu.add(0, REDO, 0, "Redo ${it.label}") }
     }
 
     private fun onMenu(id: Int): Boolean {
@@ -2189,7 +2192,6 @@ class MainActivity : AppCompatActivity() {
             REDO -> doRedo()
             TRASH -> openTrash()
             EMPTY_TRASH -> activeGrid()?.source?.let(::emptyTrash)
-            SELECT_ALL -> activeGrid()?.selectAll()
             NEW_FOLDER -> stack.last().parent?.let(::createFolder)
             HIDE -> stack.last().folder?.let { folder ->
                 pop()
@@ -2428,7 +2430,7 @@ class MainActivity : AppCompatActivity() {
         start: Int = 0,
         private val main: Boolean = false,
     ) : FrameLayout(this@MainActivity) {
-        val pages = listOf(Grid({ emptyList() }, media()), Grid(folderTiles, null, own))
+        val pages = listOf(Grid({ emptyList() }, media(), empty = "No photos or videos"), Grid(folderTiles, null, own, "No folders"))
         private val only get() = if (main) null else if (pages[1].tiles.isEmpty()) 0 else if (pages[1].complete) 1 else null
         private var page = only ?: start
         val grid get() = pages[page]
@@ -2853,12 +2855,13 @@ class MainActivity : AppCompatActivity() {
      * press selects a tile, dragging on from there selects a range, and long pressing a selected tile picks up
      * the selection. Swiping sideways while selecting covers a range too.
      * With [own], the smallest folders list their media under a heading instead, as far as that fits on the screen, and
-     * the media directly in the folder at that path comes first if everything does.
+     * the media directly in the folder at that path comes first if everything does. [empty] shows when there is nothing.
      */
     private inner class Grid(
         private val folderTiles: () -> List<Folder>,
         source: Source?,
         private val own: (() -> String?)? = null,
+        private val empty: String? = null,
     ) : ListView(this@MainActivity) {
         var source = source
             set(value) {
@@ -2996,7 +2999,7 @@ class MainActivity : AppCompatActivity() {
                 if (pin >= 0 && pin < pinned.size - 1) menu.add(0, DOWN, 0, "Move down")
                 menu.add(0, RENAME_FOLDER, 0, "Rename")
             }
-            menu.add(0, SELECT_ALL, 0, "Select all")
+            menu.add(0, SELECT_ALL, 0, "Select all").setIcon(R.drawable.ic_select_all).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
         }
 
         /** The selected folder, when nothing else is. */
@@ -3119,9 +3122,27 @@ class MainActivity : AppCompatActivity() {
             push(Screen(Viewer(this@MainActivity, shown, shown.items.indexOf(media)), hidden = stack.last().hidden))
         }
 
+        private fun drawEmpty(canvas: Canvas, text: String) {
+            val message = TextView(context).apply {
+                this.text = text
+                setTextAppearance(M.style.TextAppearance_Material3_BodyLarge)
+                setTextColor(color(M.attr.colorOnSurfaceVariant))
+                gravity = Gravity.CENTER
+                compoundDrawablePadding = dp(12)
+                setCompoundDrawablesRelativeWithIntrinsicBounds(0, R.drawable.ic_photos, 0, 0)
+                measure(MeasureSpec.makeMeasureSpec(this@Grid.width, MeasureSpec.EXACTLY), MeasureSpec.UNSPECIFIED)
+                layout(0, 0, measuredWidth, measuredHeight)
+            }
+            canvas.save()
+            canvas.translate(0f, (height - message.height) / 2f)
+            message.draw(canvas)
+            canvas.restore()
+        }
+
         /** Keeps the month at the top of the screen in view until the next one pushes it out. */
         override fun dispatchDraw(canvas: Canvas) {
             super.dispatchDraw(canvas)
+            if (empty != null && lines.isEmpty() && source?.more != true) return drawEmpty(canvas, empty)
             val top = (childCount - 1 downTo 0).firstOrNull { getChildAt(it).top <= paddingTop } ?: return
             val section = months.lastOrNull { it.line <= firstVisiblePosition + top } ?: return
             if (lines[section.line].title == null) return
@@ -3210,7 +3231,7 @@ class MainActivity : AppCompatActivity() {
             else -> null
         }
 
-        fun selectAll() {
+        private fun selectAll() {
             val src = source
             if (src != null && src.more) {
                 val gen = ++src.generation
@@ -3242,6 +3263,7 @@ class MainActivity : AppCompatActivity() {
             if (selected.size >= allKeys.size && allKeys.all { it in selected }) {
                 selected.clear()
             } else {
+                selected.clear()
                 selected.addAll(allKeys)
             }
             update()

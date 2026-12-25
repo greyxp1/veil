@@ -28,6 +28,8 @@
             style="?attr/materialButtonTonalStyle"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
+            android:textColor="@color/tab_text"
+            app:backgroundTint="@color/tab"
             android:ellipsize="end"
             android:maxWidth="160dp"
             android:singleLine="true" />
@@ -37,6 +39,8 @@
             style="?attr/materialButtonTonalStyle"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
+            android:textColor="@color/tab_text"
+            app:backgroundTint="@color/tab"
             android:text="Folders" />
     </com.google.android.material.button.MaterialButtonToggleGroup>
 </FrameLayout>

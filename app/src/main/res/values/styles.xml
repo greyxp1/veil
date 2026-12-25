@@ -7,6 +7,7 @@
         <item name="android:fastScrollStyle">@style/FastScroll</item>
         <!-- With a track, touching anywhere along the edge would scroll. -->
         <item name="android:fastScrollTrackDrawable">@null</item>
+        <item name="actionMenuTextAppearance">@style/TextAppearance.Material3.LabelLarge</item>
         <item name="popupMenuBackground">@drawable/menu</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
         <item name="android:enforceNavigationBarContrast">false</item>
@@ -14,6 +15,7 @@
 
     <!-- Photos and videos open on black in either mode. -->
     <style name="Theme.Dark" parent="Theme.Material3Expressive.DynamicColors.Dark.NoActionBar">
+        <item name="actionMenuTextAppearance">@style/TextAppearance.Material3.LabelLarge</item>
         <item name="popupMenuBackground">@drawable/menu</item>
     </style>
 
