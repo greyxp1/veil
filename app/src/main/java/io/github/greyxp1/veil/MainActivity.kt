@@ -2092,7 +2092,8 @@ class MainActivity : Activity() {
                     menu.add(0, EMPTY_TRASH, 0, "Empty trash")
                 } else {
                     if (top.parent != null && (top.folder != null || (top.view as Home).grid.source == null)) menu.add(0, NEW_FOLDER, 0, "New folder")
-                    if (top.folder != null) {
+                    top.folder?.let { folder ->
+                        menu.add(0, PIN, 0, if (isPinned(folder.path)) "Unpin folder" else "Pin folder")
                         menu.add(0, RENAME_FOLDER, 0, "Rename folder")
                         menu.add(0, MOVE_FOLDER, 0, "Move folder")
                         menu.add(0, DELETE_FOLDER, 0, "Delete folder")
@@ -2135,6 +2136,10 @@ class MainActivity : Activity() {
             EMPTY_TRASH -> activeGrid()?.source?.let(::emptyTrash)
             SELECT_ALL -> activeGrid()?.selectAll()
             NEW_FOLDER -> stack.last().parent?.let(::createFolder)
+            PIN -> stack.last().folder?.let { folder ->
+                folderAction(PIN, folder)
+                invalidateOptionsMenu()
+            }
             RENAME_FOLDER -> stack.last().folder?.let { folder ->
                 val screen = stack.last()
                 renameFolder(folder) { if (stack.lastOrNull() === screen) pop() }
