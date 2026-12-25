@@ -11,7 +11,7 @@
         android:label="Veil"
         android:theme="@style/Theme">
         <meta-data android:name="xposedmodule" android:value="true" />
-        <meta-data android:name="xposeddescription" android:value="Photo gallery that hides folders from the photo picker grid, pins folders and adds folder and Immich search" />
+        <meta-data android:name="xposeddescription" android:value="Photo gallery that hides folders from the photo picker grid, pins folders and adds folder and photo search" />
         <meta-data android:name="xposedminversion" android:value="93" />
         <meta-data android:name="xposedsharedprefs" android:value="true" />
         <meta-data android:name="xposedscope" android:resource="@array/scope" />

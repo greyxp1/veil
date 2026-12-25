@@ -419,9 +419,9 @@ class Hook : IXposedHookLoadPackage {
                     val original = param.result as? Cursor ?: return@guard
                     val state = Store.get()
                     val ids = LinkedHashSet<Long>()
-                    // Immich returns a single page. The picker always sends a page token, which is null on the first page.
+                    // The search server returns a single page. The picker always sends a page token, which is null on the first page.
                     if ((param.args[1] as Bundle?)?.getString(CloudMediaProviderContract.EXTRA_PAGE_TOKEN) == null) {
-                        immichSearch(param.args[0] as String, param.args[2] as CancellationSignal?).mapNotNullTo(ids) { state.match(it)?.id }
+                        photoSearch(param.args[0] as String, param.args[2] as CancellationSignal?).mapNotNullTo(ids) { state.match(it)?.id }
                     }
                     original.use {
                         val idIndex = it.getColumnIndexOrThrow("id")
@@ -438,11 +438,11 @@ class Hook : IXposedHookLoadPackage {
         for (id in ids) addRow(arrayOf(id.toString(), MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL, id).toString()))
     }
 
-    /** Asks Veil's own process for Immich matches, since MediaProvider cannot reach the network. */
-    private fun immichSearch(text: String, signal: CancellationSignal?): List<String> = try {
-        immichPaths(AndroidAppHelper.currentApplication().contentResolver, text, signal)
+    /** Asks Veil's own process for photo search matches, since MediaProvider cannot reach the network. */
+    private fun photoSearch(text: String, signal: CancellationSignal?): List<String> = try {
+        searchPaths(AndroidAppHelper.currentApplication().contentResolver, text, signal)
     } catch (t: Throwable) {
-        log("Immich search failed", t)
+        log("Photo search failed", t)
         emptyList()
     }
 

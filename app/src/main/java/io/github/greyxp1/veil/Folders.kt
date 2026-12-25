@@ -172,7 +172,7 @@ fun removeEmptyFolder(root: File, path: String): Boolean {
 
 fun List<Media>.byFile() = associateBy { (it.path + it.name).lowercase() }
 
-/** Finds the row whose relative path is the longest suffix of an Immich server path. */
+/** Finds the row whose relative path is the longest suffix of a search server path. */
 fun Map<String, Media>.match(serverPath: String): Media? {
     var slash = serverPath.indexOf('/')
     while (slash >= 0) {
@@ -182,8 +182,8 @@ fun Map<String, Media>.match(serverPath: String): Media? {
     return null
 }
 
-/** Asks Veil's SearchProvider for the server paths of Immich matches. */
-fun immichPaths(resolver: ContentResolver, text: String, signal: CancellationSignal? = null): List<String> {
+/** Asks Veil's SearchProvider for the server paths of photo search matches. */
+fun searchPaths(resolver: ContentResolver, text: String, signal: CancellationSignal? = null): List<String> {
     val uri = Uri.Builder().scheme("content").authority(SEARCH_AUTHORITY).appendQueryParameter("q", text).build()
     return resolver.query(uri, null, null, null, null, signal)?.use {
         buildList { while (it.moveToNext()) add(it.getString(0)) }
@@ -191,12 +191,12 @@ fun immichPaths(resolver: ContentResolver, text: String, signal: CancellationSig
 }
 
 // Vector moves every SharedPreferences file of a module into its world-readable prefs folder,
-// so the Immich URL and API key live in Veil's private files instead.
-private fun Context.immichFile() = File(noBackupFilesDir, "immich.properties")
+// so the search server's URL and API key live in Veil's private files instead.
+private fun Context.searchFile() = File(noBackupFilesDir, "search.properties")
 
-fun Context.immich() = Properties().apply { immichFile().takeIf { it.exists() }?.inputStream()?.use(::load) }
+fun Context.searchSettings() = Properties().apply { searchFile().takeIf { it.exists() }?.inputStream()?.use(::load) }
 
-fun Context.saveImmich(key: String, value: String) {
-    val settings = immich().apply { setProperty(key, value) }
-    immichFile().outputStream().use { settings.store(it, null) }
+fun Context.saveSearchSetting(key: String, value: String) {
+    val settings = searchSettings().apply { setProperty(key, value) }
+    searchFile().outputStream().use { settings.store(it, null) }
 }

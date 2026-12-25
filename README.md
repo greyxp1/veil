@@ -1,6 +1,6 @@
 # Veil
 
-Veil is a photo gallery and an Xposed module for the Android 17 system photo picker. Folders hidden in Veil stay out of its All view and out of the picker's main Photos grid and Videos album, and pinned folders come first in both. The picker also gains folder name suggestions in its search and can answer typed searches with an Immich server's smart and OCR search.
+Veil is a photo gallery and an Xposed module for the Android 17 system photo picker. Folders hidden in Veil stay out of its All view and out of the picker's main Photos grid and Videos album, and pinned folders come first in both. The picker also gains folder name suggestions in its search and can answer typed searches with smart and OCR search from your own server.
 
 The module hooks MediaProvider (`com.google.android.providers.media.module`) and was written against MediaProvider version 37. Every hook falls back to stock picker behaviour if it fails.
 
@@ -21,8 +21,8 @@ Opening hidden folders, or moving photos into one, asks for a fingerprint or the
 
 The picker applies hide and pin changes the next time it loads.
 
-## Immich search
+## Photo search
 
-Veil finds search text in the external libraries of an Immich account that mirror the phone's storage, in its own search and alongside the picker's stock results. Immich assets map to phone files by the longest matching end of their path, so a library at `/var/lib/phone` holding `DCIM/Camera/IMG_1.jpg` matches `/storage/emulated/0/DCIM/Camera/IMG_1.jpg`. Hidden folders stay out of the results.
+Veil finds photos by their content and the text in them through a server that offers Immich's search API and mirrors the phone's storage, in its own search and alongside the picker's stock results. Its results map to phone files by the longest matching end of their path, so a mirror at `/var/lib/phone` holding `DCIM/Camera/IMG_1.jpg` matches `/storage/emulated/0/DCIM/Camera/IMG_1.jpg`. Hidden folders stay out of the results.
 
-Enter the server URL, such as `https://immich.example.com`, and an API key with only the `asset.read` permission in Veil's settings. If the server takes longer than two seconds, searches show only folder or stock results.
+Enter the server's address, such as `https://photos.example.com`, and its API key in Veil's settings. If the server takes longer than two seconds, searches show only folder or stock results.

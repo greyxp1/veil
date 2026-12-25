@@ -18,7 +18,7 @@ private const val OCR_LIMIT = 100
 private const val SMART_LIMIT = 50
 
 /**
- * Runs Immich OCR and smart searches for the hook, since MediaProvider has no network access.
+ * Runs OCR and smart searches on a server with Immich's search API for the hook, since MediaProvider has no network access.
  * Returns the server paths of matching assets from external libraries, OCR matches first.
  */
 class SearchProvider : ContentProvider() {
@@ -29,9 +29,9 @@ class SearchProvider : ContentProvider() {
     override fun query(uri: Uri, projection: Array<String>?, selection: String?, args: Array<String>?, sortOrder: String?): Cursor {
         val cursor = MatrixCursor(arrayOf("path"))
         val text = uri.getQueryParameter("q")?.trim().orEmpty()
-        val immich = context!!.immich()
-        val server = immich.getProperty(KEY_SERVER)?.trim()?.trimEnd('/').orEmpty()
-        val key = immich.getProperty(KEY_API_KEY)?.trim().orEmpty()
+        val settings = context!!.searchSettings()
+        val server = settings.getProperty(KEY_SERVER)?.trim()?.trimEnd('/').orEmpty()
+        val key = settings.getProperty(KEY_API_KEY)?.trim().orEmpty()
         if (text.isEmpty() || server.isEmpty() || key.isEmpty()) return cursor
 
         val searches = listOf(
@@ -46,7 +46,7 @@ class SearchProvider : ContentProvider() {
                 paths += search.get(deadline - SystemClock.elapsedRealtime(), TimeUnit.MILLISECONDS)
             } catch (e: Exception) {
                 search.cancel(true)
-                Log.w("Veil", "Immich search failed: $e")
+                Log.w("Veil", "Photo search failed: $e")
             }
         }
         paths.forEach { cursor.addRow(arrayOf(it)) }

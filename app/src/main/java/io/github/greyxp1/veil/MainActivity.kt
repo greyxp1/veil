@@ -2314,7 +2314,7 @@ class MainActivity : AppCompatActivity() {
             updateStatus()
             runIo {
                 val byFile = rows.byFile()
-                val ids = runCatching { immichPaths(contentResolver, text, sig) }.getOrDefault(emptyList())
+                val ids = runCatching { searchPaths(contentResolver, text, sig) }.getOrDefault(emptyList())
                     .mapNotNull { byFile.match(it)?.id }.distinct()
                 runOnUiThread {
                     if (isDestroyed || mySeq != seq) return@runOnUiThread
@@ -2354,15 +2354,26 @@ class MainActivity : AppCompatActivity() {
         }
         addView(content)
         if (!moduleEnabled) layoutInflater.inflate(R.layout.warning, content)
-        val immich = immich()
+        content.addView(TextView(context).apply {
+            text = "Photo search"
+            setTextAppearance(M.style.TextAppearance_Material3_TitleMedium_Emphasized)
+            setTextColor(color(M.attr.colorOnSurface))
+        })
+        content.addView(TextView(context).apply {
+            text = "Finds photos by their content and the text in them."
+            setTextAppearance(M.style.TextAppearance_Material3_BodyMedium)
+            setTextColor(color(M.attr.colorOnSurfaceVariant))
+            setPadding(0, dp(4), 0, dp(8))
+        })
+        val settings = searchSettings()
         for ((key, label, variation) in listOf(
-            Triple(KEY_SERVER, "Immich server URL", InputType.TYPE_TEXT_VARIATION_URI),
-            Triple(KEY_API_KEY, "Immich API key", InputType.TYPE_TEXT_VARIATION_PASSWORD),
+            Triple(KEY_SERVER, "Server address", InputType.TYPE_TEXT_VARIATION_URI),
+            Triple(KEY_API_KEY, "API key", InputType.TYPE_TEXT_VARIATION_PASSWORD),
         )) {
-            field(content, label, immich.getProperty(key).orEmpty()).apply {
+            field(content, label, settings.getProperty(key).orEmpty()).apply {
                 editText!!.inputType = InputType.TYPE_CLASS_TEXT or variation
                 if (key == KEY_API_KEY) endIconMode = TextInputLayout.END_ICON_PASSWORD_TOGGLE
-                editText!!.doAfterTextChanged { saveImmich(key, it.toString().trim()) }
+                editText!!.doAfterTextChanged { saveSearchSetting(key, it.toString().trim()) }
             }
         }
     }
