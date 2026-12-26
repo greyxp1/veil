@@ -5,6 +5,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.SurfaceTexture
 import android.graphics.drawable.GradientDrawable
@@ -787,6 +788,11 @@ class VideoEditor(
         fun setThumbs(list: List<Bitmap>) {
             thumbs = list
             invalidate()
+        }
+
+        // The handles rest where swipes from the screen edge would otherwise go back.
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            systemGestureExclusionRects = listOf(Rect(0, 0, w, h))
         }
 
         private fun trackLeft() = handleW
