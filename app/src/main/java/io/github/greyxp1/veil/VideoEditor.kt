@@ -528,6 +528,8 @@ class VideoEditor(
             egl = GlSurfaceTranscoder(encInputSurface, outW, outH, cropLeft, cropTop, cropRight, cropBottom, totalRotation, Handler(stThread.looper))
 
             val inMime = inVideoFormat.getString(MediaFormat.KEY_MIME)!!
+            // The renderer applies the rotation, which the decoder would otherwise add a second time.
+            inVideoFormat.setInteger(MediaFormat.KEY_ROTATION, 0)
             decoder = MediaCodec.createDecoderByType(inMime)
             decoder.configure(inVideoFormat, egl.decoderSurface, null, 0)
             decoder.start()
