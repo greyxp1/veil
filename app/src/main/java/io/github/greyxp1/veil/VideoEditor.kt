@@ -622,7 +622,7 @@ class VideoEditor(
                     if (outIdx >= 0) {
                         val eos = (decInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
                         val pts = decInfo.presentationTimeUs
-                        val inRange = !eos && decInfo.size > 0 && pts >= startUs && (endUs <= 0 || pts <= endUs)
+                        val inRange = decInfo.size > 0 && pts >= startUs && (endUs <= 0 || pts <= endUs)
                         decoder.releaseOutputBuffer(outIdx, inRange)
                         if (inRange) {
                             if (firstOutPts < 0) firstOutPts = pts
