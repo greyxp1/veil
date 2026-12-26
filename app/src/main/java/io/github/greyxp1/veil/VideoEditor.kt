@@ -33,6 +33,7 @@ import android.view.MotionEvent
 import android.view.Surface
 import android.view.TextureView
 import android.view.View
+import android.view.WindowInsets
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -345,7 +346,10 @@ class VideoEditor(
         val vh = previewStage.height.toFloat()
         if (vw <= 0f || vh <= 0f) return RectF()
         val pad = 12 * dp
-        val availW = (vw - pad * 2).coerceAtLeast(1f)
+        // Keeps the crop handles out of reach of the back gesture, which apps can only turn off for a short stretch of each edge.
+        val gestures = rootWindowInsets?.getInsets(WindowInsets.Type.systemGestures())
+        val side = pad + max(gestures?.left ?: 0, gestures?.right ?: 0)
+        val availW = (vw - side * 2).coerceAtLeast(1f)
         val availH = (vh - pad * 2).coerceAtLeast(1f)
         val (dw, dh) = effectiveDisplaySize()
         val scale = min(availW / dw, availH / dh)
