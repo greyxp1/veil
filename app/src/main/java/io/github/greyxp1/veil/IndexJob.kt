@@ -121,10 +121,10 @@ class IndexJob : JobService() {
             val index = PhotoIndex.get(context)
             var missing = index.missing()
             if (missing.isEmpty()) return true
-            val ahead = Executors.newSingleThreadExecutor()
-            try {
-                Model(context).Pictures().use { pictures ->
-                    TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS).use { reader ->
+            Model(context).Pictures().use { pictures ->
+                TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS).use { reader ->
+                    val ahead = Executors.newSingleThreadExecutor()
+                    try {
                         fun read(media: Media) = ahead.submit<Pair<Bitmap?, String>> {
                             val picture = runCatching { open(context, media) }.getOrNull()
                             val text = if (picture == null || media.video) "" else runCatching {
@@ -135,7 +135,10 @@ class IndexJob : JobService() {
                         while (missing.isNotEmpty()) {
                             var next = read(missing[0])
                             for ((i, media) in missing.withIndex()) {
-                                if (stopped()) return false
+                                if (stopped()) {
+                                    next.cancel(false)
+                                    return false
+                                }
                                 val (picture, text) = next.get()
                                 // The next one is read while this one is described.
                                 missing.getOrNull(i + 1)?.let { next = read(it) }
@@ -143,11 +146,11 @@ class IndexJob : JobService() {
                             }
                             missing = index.missing()
                         }
+                    } finally {
+                        ahead.shutdown()
+                        ahead.awaitTermination(1, TimeUnit.MINUTES)
                     }
                 }
-            } finally {
-                ahead.shutdown()
-                ahead.awaitTermination(1, TimeUnit.MINUTES)
             }
             return true
         }
