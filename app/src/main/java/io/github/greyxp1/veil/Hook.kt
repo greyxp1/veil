@@ -81,9 +81,7 @@ private class State(
         }
     }
 
-    private val byFile by lazy { rows.byFile() }
-
-    fun match(serverPath: String) = byFile.match(serverPath)
+    val ids by lazy { rows.mapTo(HashSet()) { it.id } }
 
     fun folder(path: String) = folders[path.lowercase()]
 }
@@ -419,9 +417,9 @@ class Hook : IXposedHookLoadPackage {
                     val original = param.result as? Cursor ?: return@guard
                     val state = Store.get()
                     val ids = LinkedHashSet<Long>()
-                    // The search server returns a single page. The picker always sends a page token, which is null on the first page.
+                    // Veil returns a single page. The picker always sends a page token, which is null on the first page.
                     if ((param.args[1] as Bundle?)?.getString(CloudMediaProviderContract.EXTRA_PAGE_TOKEN) == null) {
-                        photoSearch(param.args[0] as String, param.args[2] as CancellationSignal?).mapNotNullTo(ids) { state.match(it)?.id }
+                        photoSearch(param.args[0] as String, param.args[2] as CancellationSignal?).filterTo(ids) { it in state.ids }
                     }
                     original.use {
                         val idIndex = it.getColumnIndexOrThrow("id")
@@ -438,9 +436,8 @@ class Hook : IXposedHookLoadPackage {
         for (id in ids) addRow(arrayOf(id.toString(), MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL, id).toString()))
     }
 
-    /** Asks Veil's own process for photo search matches, since MediaProvider cannot reach the network. */
-    private fun photoSearch(text: String, signal: CancellationSignal?): List<String> = try {
-        searchPaths(AndroidAppHelper.currentApplication().contentResolver, text, signal)
+    private fun photoSearch(text: String, signal: CancellationSignal?): List<Long> = try {
+        searchPhotos(AndroidAppHelper.currentApplication().contentResolver, text, signal)
     } catch (t: Throwable) {
         log("Photo search failed", t)
         emptyList()

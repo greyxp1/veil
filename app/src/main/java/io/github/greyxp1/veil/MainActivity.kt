@@ -39,7 +39,6 @@ import android.os.Looper
 import android.provider.MediaStore
 import android.provider.Settings
 import android.text.Editable
-import android.text.InputType
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.TextWatcher
@@ -469,6 +468,7 @@ class MainActivity : AppCompatActivity() {
             sweep(emptyList())
             versions.expire()
         }
+        runIo { runCatching { IndexJob.hurry(this) }.onFailure { Log.w("Veil", "Preparing photo search failed", it) } }
         reindex()
     }
 
@@ -2315,9 +2315,7 @@ class MainActivity : AppCompatActivity() {
             searching = true
             updateStatus()
             runIo {
-                val byFile = rows.byFile()
-                val ids = runCatching { searchPaths(contentResolver, text, sig) }.getOrDefault(emptyList())
-                    .mapNotNull { byFile.match(it)?.id }.distinct()
+                val ids = runCatching { searchPhotos(contentResolver, text, sig) }.onFailure { Log.w("Veil", "Photo search failed", it) }.getOrDefault(emptyList())
                 runOnUiThread {
                     if (isDestroyed || mySeq != seq) return@runOnUiThread
                     searching = false
@@ -2362,22 +2360,35 @@ class MainActivity : AppCompatActivity() {
             setTextColor(color(M.attr.colorOnSurface))
         })
         content.addView(TextView(context).apply {
-            text = "Finds photos by their content and the text in them."
+            text = "Finds photos by what they show and the text in them, without leaving your phone."
             setTextAppearance(M.style.TextAppearance_Material3_BodyMedium)
             setTextColor(color(M.attr.colorOnSurfaceVariant))
             setPadding(0, dp(4), 0, dp(8))
         })
-        val settings = searchSettings()
-        for ((key, label, variation) in listOf(
-            Triple(KEY_SERVER, "Server address", InputType.TYPE_TEXT_VARIATION_URI),
-            Triple(KEY_API_KEY, "API key", InputType.TYPE_TEXT_VARIATION_PASSWORD),
-        )) {
-            field(content, label, settings.getProperty(key).orEmpty()).apply {
-                editText!!.inputType = InputType.TYPE_CLASS_TEXT or variation
-                if (key == KEY_API_KEY) endIconMode = TextInputLayout.END_ICON_PASSWORD_TOGGLE
-                editText!!.doAfterTextChanged { saveSearchSetting(key, it.toString().trim()) }
+        val status = TextView(context).apply {
+            setTextAppearance(M.style.TextAppearance_Material3_BodyMedium)
+            setTextColor(color(M.attr.colorOnSurface))
+        }
+        content.addView(status)
+        val update = object : Runnable {
+            override fun run() {
+                if (!isAttachedToWindow && status.text.isNotEmpty()) return
+                runIo {
+                    val ready = Model(context).ready
+                    val done = PhotoIndex.get(context).count()
+                    val total = queryMedia(contentResolver).size
+                    runOnUiThread {
+                        status.text = when {
+                            !ready -> "Downloads its 820 MB model once on Wi-Fi."
+                            done < total -> "%,d of %,d ready. The rest follow while charging, fastest after opening Veil.".format(done, total)
+                            else -> "All %,d photos and videos are ready.".format(total)
+                        }
+                    }
+                }
+                postDelayed(this, 5000)
             }
         }
+        update.run()
     }
 
     /** Adds a text field to [parent]. */

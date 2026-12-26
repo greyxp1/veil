@@ -1,0 +1,162 @@
+package io.github.greyxp1.veil
+
+import android.content.ContentValues
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteOpenHelper
+import android.os.Handler
+import android.os.Looper
+import android.provider.MediaStore
+import androidx.core.database.sqlite.transaction
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlin.concurrent.thread
+import kotlin.math.exp
+import kotlin.math.max
+
+private const val LIMIT = 1000
+
+// How long the model stays loaded after a search.
+private const val REST_MS = 60_000L
+
+// How the model turns the closeness of a picture and a text into the chance that they match.
+private const val SCALE = 112.67f
+private const val BIAS = -16.77f
+
+// Real matches often score this low, but pictures of anything else score lower still.
+private const val MATCH = 0.0002f
+
+// The model rates photos of a cat far lower for "animal" than for "cat", so broad words also look for what they cover.
+private val KINDS = mapOf(
+    "animal" to listOf("cat", "dog", "bird", "fish", "horse", "rabbit", "insect", "reptile", "cow", "monkey", "bear"),
+    "pet" to listOf("cat", "dog", "bird", "fish", "rabbit", "hamster"),
+    "vehicle" to listOf("car", "truck", "bus", "motorcycle", "bicycle", "train", "airplane", "boat"),
+    "food" to listOf("meal", "pizza", "burger", "fruit", "vegetables", "dessert", "cake", "bread", "meat", "soup", "salad"),
+    "plant" to listOf("flower", "tree", "grass", "houseplant"),
+)
+
+/** What each photo and video shows and the text in it, kept private to Veil. */
+class PhotoIndex private constructor(private val context: Context) :
+    SQLiteOpenHelper(context, File(context.noBackupFilesDir, "photos.db").path, null, 1) {
+    private class Vectors(val ids: LongArray, val values: FloatArray)
+
+    private val model = Model(context)
+    private var vectors: Vectors? = null
+    private var words: Model.Words? = null
+    private val handler = Handler(Looper.getMainLooper())
+    private val rest = Runnable { thread { rest() } }
+
+    override fun onCreate(db: SQLiteDatabase) {
+        db.execSQL("CREATE TABLE photos(id INTEGER PRIMARY KEY, modified INTEGER NOT NULL, vector BLOB)")
+        db.execSQL("CREATE VIRTUAL TABLE texts USING fts4(content, tokenize=unicode61)")
+        db.execSQL("CREATE TABLE library(version TEXT NOT NULL)")
+    }
+
+    override fun onUpgrade(db: SQLiteDatabase, old: Int, new: Int) = Unit
+
+    /** Drops entries of files that are gone and returns the files that still need one, newest first. */
+    fun missing(): List<Media> {
+        val db = writableDatabase
+        // IDs point to other files once MediaStore rebuilds its database, which also changes its version.
+        val version = MediaStore.getVersion(context, MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        val known = db.rawQuery("SELECT version FROM library", null).use { if (it.moveToFirst()) it.getString(0) else null }
+        if (known != version) db.transaction {
+            for (table in listOf("photos", "texts", "library")) delete(table, null, null)
+            insert("library", null, ContentValues().apply { put("version", version) })
+        }
+        val rows = queryMedia(context.contentResolver)
+        val done = HashMap<Long, Long>()
+        db.rawQuery("SELECT id, modified FROM photos", null).use { while (it.moveToNext()) done[it.getLong(0)] = it.getLong(1) }
+        val gone = done.keys - rows.mapTo(HashSet()) { it.id }
+        if (gone.isNotEmpty()) db.transaction { gone.forEach { remove(it) } }
+        if (gone.isNotEmpty() || known != version) synchronized(this) { vectors = null }
+        return rows.filter { done[it.id] != it.modified }
+    }
+
+    private fun SQLiteDatabase.remove(id: Long) {
+        delete("photos", "id = $id", null)
+        delete("texts", "docid = $id", null)
+    }
+
+    /** Saves what [media] shows, or that it can't be read when [vector] is null. */
+    fun save(media: Media, vector: FloatArray?, text: String) {
+        writableDatabase.transaction {
+            remove(media.id)
+            insertOrThrow("photos", null, ContentValues().apply {
+                put("id", media.id)
+                put("modified", media.modified)
+                put("vector", vector?.let { ByteBuffer.allocate(it.size * 4).order(ByteOrder.nativeOrder()).apply { asFloatBuffer().put(it) }.array() })
+            })
+            if (text.isNotEmpty()) insertOrThrow("texts", null, ContentValues().apply {
+                put("docid", media.id)
+                put("content", text)
+            })
+        }
+        synchronized(this) { vectors = null }
+    }
+
+    fun count() = readableDatabase.compileStatement("SELECT COUNT(*) FROM photos").use { it.simpleQueryForLong().toInt() }
+
+    /** The IDs of photos and videos that show [text] and of those with it written in them, in turn, best and newest first. */
+    fun search(text: String): Set<Long> {
+        val shown = if (model.ready) shows(text) else emptyList()
+        val written = reads(text)
+        return (0 until max(shown.size, written.size)).flatMapTo(LinkedHashSet()) { listOfNotNull(shown.getOrNull(it), written.getOrNull(it)) }
+    }
+
+    private fun reads(text: String): List<Long> {
+        val terms = text.lowercase().split(Regex("[^\\p{L}\\p{M}\\p{N}]+")).filter { it.isNotEmpty() }
+        if (terms.isEmpty()) return emptyList()
+        fun find(query: String) =
+            readableDatabase.rawQuery("SELECT docid FROM texts WHERE texts MATCH ? ORDER BY docid DESC LIMIT $LIMIT", arrayOf(query))
+                .use { buildList { while (it.moveToNext()) add(it.getLong(0)) } }
+        // The beginning of a word only counts when it isn't one itself, or "cat" would find every "category".
+        return find(terms.joinToString(" ")).ifEmpty { find(terms.joinToString(" ") { "$it*" }) }
+    }
+
+    @Synchronized
+    private fun shows(text: String): List<Long> {
+        handler.removeCallbacks(rest)
+        handler.postDelayed(rest, REST_MS)
+        val describer = words ?: model.Words().also { words = it }
+        val queries = (listOf(text) + KINDS[text.lowercase().removeSuffix("s")].orEmpty()).map(describer::describe)
+        val size = queries[0].size
+        val vectors = vectors ?: load(size).also { vectors = it }
+        val chances = FloatArray(vectors.ids.size) { row ->
+            val start = row * size
+            val closest = queries.maxOf { query ->
+                var sum = 0f
+                for (i in query.indices) sum += vectors.values[start + i] * query[i]
+                sum
+            }
+            1 / (1 + exp(-(closest * SCALE + BIAS)))
+        }
+        return chances.indices.filter { chances[it] >= MATCH }.sortedByDescending { chances[it] }.take(LIMIT).map { vectors.ids[it] }
+    }
+
+    private fun load(size: Int): Vectors = readableDatabase.rawQuery("SELECT id, vector FROM photos WHERE vector IS NOT NULL", null).use {
+        val ids = LongArray(it.count)
+        val values = FloatArray(it.count * size)
+        while (it.moveToNext()) {
+            ids[it.position] = it.getLong(0)
+            ByteBuffer.wrap(it.getBlob(1)).order(ByteOrder.nativeOrder()).asFloatBuffer().get(values, it.position * size, size)
+        }
+        Vectors(ids, values)
+    }
+
+    /** Frees the memory that searching takes. */
+    @Synchronized
+    private fun rest() {
+        words?.close()
+        words = null
+        vectors = null
+    }
+
+    companion object {
+        private var instance: PhotoIndex? = null
+
+        @Synchronized
+        fun get(context: Context) = instance ?: PhotoIndex(context.applicationContext).also { instance = it }
+    }
+}

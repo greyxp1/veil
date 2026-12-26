@@ -10,7 +10,6 @@ import android.os.CancellationSignal
 import android.os.Environment
 import android.provider.MediaStore
 import java.io.File
-import java.util.Properties
 
 const val PREFS = "veil"
 const val KEY_HIDDEN = "hidden"
@@ -23,8 +22,6 @@ const val KEY_EMPTIED = "emptied"
 const val KEY_UNLOCK = "unlock"
 const val UNLOCK_MS = 5 * 60_000L
 
-const val KEY_SERVER = "server"
-const val KEY_API_KEY = "key"
 const val SEARCH_AUTHORITY = "io.github.greyxp1.veil.search"
 const val ACTION_VEIL_PICK = "io.github.greyxp1.veil.action.PICK"
 const val EXTRA_PICKED_IDS = "io.github.greyxp1.veil.extra.PICKED_IDS"
@@ -170,33 +167,10 @@ fun removeEmptyFolder(root: File, path: String): Boolean {
     return false
 }
 
-fun List<Media>.byFile() = associateBy { (it.path + it.name).lowercase() }
-
-/** Finds the row whose relative path is the longest suffix of a search server path. */
-fun Map<String, Media>.match(serverPath: String): Media? {
-    var slash = serverPath.indexOf('/')
-    while (slash >= 0) {
-        get(serverPath.substring(slash + 1).lowercase())?.let { return it }
-        slash = serverPath.indexOf('/', slash + 1)
-    }
-    return null
-}
-
-/** Asks Veil's SearchProvider for the server paths of photo search matches. */
-fun searchPaths(resolver: ContentResolver, text: String, signal: CancellationSignal? = null): List<String> {
+/** Asks Veil's own process for the MediaStore IDs of photo search matches, best first. */
+fun searchPhotos(resolver: ContentResolver, text: String, signal: CancellationSignal? = null): List<Long> {
     val uri = Uri.Builder().scheme("content").authority(SEARCH_AUTHORITY).appendQueryParameter("q", text).build()
     return resolver.query(uri, null, null, null, null, signal)?.use {
-        buildList { while (it.moveToNext()) add(it.getString(0)) }
+        buildList { while (it.moveToNext()) add(it.getLong(0)) }
     }.orEmpty()
-}
-
-// Vector moves every SharedPreferences file of a module into its world-readable prefs folder,
-// so the search server's URL and API key live in Veil's private files instead.
-private fun Context.searchFile() = File(noBackupFilesDir, "search.properties")
-
-fun Context.searchSettings() = Properties().apply { searchFile().takeIf { it.exists() }?.inputStream()?.use(::load) }
-
-fun Context.saveSearchSetting(key: String, value: String) {
-    val settings = searchSettings().apply { setProperty(key, value) }
-    searchFile().outputStream().use { settings.store(it, null) }
 }

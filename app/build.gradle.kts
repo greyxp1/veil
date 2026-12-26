@@ -14,6 +14,7 @@ android {
         targetSdk = 36
         versionCode = 1
         versionName = "0.1"
+        ndk { abiFilters += "arm64-v8a" }
     }
 
     buildTypes {
@@ -37,5 +38,7 @@ dependencies {
     // Unlike the platform class, it keeps lens tags when rewriting a file.
     implementation("androidx.exifinterface:exifinterface:1.4.1")
     implementation("com.google.android.material:material:1.14.0")
+    implementation("com.google.mlkit:text-recognition:16.0.1")
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.32.0")
     compileOnly("de.robv.android.xposed:api:82")
 }
