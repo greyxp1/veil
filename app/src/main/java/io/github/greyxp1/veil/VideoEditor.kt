@@ -11,6 +11,7 @@ import android.graphics.SurfaceTexture
 import android.graphics.drawable.GradientDrawable
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
@@ -388,8 +389,8 @@ class VideoEditor(
     }
 
     /**
-     * Whether to copy frames from [startUs], which includes everything since the keyframe before it. That is at most one
-     * extra frame, except in HDR videos, which re-encoding would turn into SDR with the wrong colors.
+     * Whether to copy frames from [startUs], which includes everything since the keyframe before it. That is at most
+     * one extra frame, except in HDR videos when the device cannot re-encode them in HDR.
      */
     private fun canCopyFrom(startUs: Long): Boolean {
         val extractor = MediaExtractor()
@@ -398,8 +399,16 @@ class VideoEditor(
             val track = (0 until extractor.trackCount).firstOrNull {
                 extractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME).orEmpty().startsWith("video/")
             } ?: throw IOException("No video track")
-            val transfer = extractor.getTrackFormat(track).getInteger(MediaFormat.KEY_COLOR_TRANSFER, 0)
-            if (transfer == MediaFormat.COLOR_TRANSFER_HLG || transfer == MediaFormat.COLOR_TRANSFER_ST2084) return true
+            val format = extractor.getTrackFormat(track)
+            val transfer = format.getInteger(MediaFormat.KEY_COLOR_TRANSFER, 0)
+            if (isHdrTransfer(transfer)) {
+                val w = format.getInteger(MediaFormat.KEY_WIDTH, 0).takeIf { it > 0 } ?: rawW
+                val h = format.getInteger(MediaFormat.KEY_HEIGHT, 0).takeIf { it > 0 } ?: rawH
+                val rot = (srcRotation + extraRotation) % 360
+                val dispW = if (rot % 180 == 0) w else h
+                val dispH = if (rot % 180 == 0) h else w
+                if (findHdrEncoder(transfer, dispW, dispH) == null) return true
+            }
             extractor.selectTrack(track)
             extractor.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
             return extractor.sampleTime >= startUs - 34_000
@@ -505,11 +514,6 @@ class VideoEditor(
         mute: Boolean,
         onProgress: (Int) -> Unit,
     ) {
-        val dispW = if (totalRotation % 180 == 0) rawW else rawH
-        val dispH = if (totalRotation % 180 == 0) rawH else rawW
-        val outW = ((dispW * (cropRight - cropLeft)).toInt() and 0x7FFFFFFE).coerceAtLeast(16)
-        val outH = ((dispH * (cropBottom - cropTop)).toInt() and 0x7FFFFFFE).coerceAtLeast(16)
-
         val extractor = MediaExtractor()
         var decoder: MediaCodec? = null
         var encoder: MediaCodec? = null
@@ -530,24 +534,65 @@ class VideoEditor(
             }
             require(videoTrack >= 0) { "No video track" }
             val inVideoFormat = extractor.getTrackFormat(videoTrack)
-            val fps = if (inVideoFormat.containsKey(MediaFormat.KEY_FRAME_RATE)) inVideoFormat.getInteger(MediaFormat.KEY_FRAME_RATE) else 30
+            val srcW = if (rawW > 0) rawW else inVideoFormat.getInteger(MediaFormat.KEY_WIDTH)
+            val srcH = if (rawH > 0) rawH else inVideoFormat.getInteger(MediaFormat.KEY_HEIGHT)
+            val dispW = if (totalRotation % 180 == 0) srcW else srcH
+            val dispH = if (totalRotation % 180 == 0) srcH else srcW
+            val rawOutW = ((dispW * (cropRight - cropLeft)).toInt() and 0x7FFFFFFE).coerceAtLeast(16)
+            val rawOutH = ((dispH * (cropBottom - cropTop)).toInt() and 0x7FFFFFFE).coerceAtLeast(16)
 
+            val inTransfer = inVideoFormat.getInteger(MediaFormat.KEY_COLOR_TRANSFER, 0)
+            val hdr = if (isHdrTransfer(inTransfer)) {
+                findHdrEncoder(inTransfer, rawOutW, rawOutH)
+                    ?: throw IOException("Device cannot encode HDR video at ${rawOutW}x$rawOutH")
+            } else {
+                null
+            }
+            val outW = hdr?.let { alignSize(rawOutW, it.caps.supportedWidths, it.caps.widthAlignment) } ?: rawOutW
+            val outH = hdr?.let { alignSize(rawOutH, it.caps.supportedHeights, it.caps.heightAlignment) } ?: rawOutH
+
+            val fps = inVideoFormat.getNumber(MediaFormat.KEY_FRAME_RATE)?.toInt() ?: 30
             val areaRatio = (outW.toFloat() * outH) / max(1f, dispW.toFloat() * dispH)
             val targetBitrate = (bitrate * areaRatio).toInt().coerceIn(1_500_000, 20_000_000)
 
-            val encFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, outW, outH).apply {
+            val outMime = if (hdr != null) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
+            val hdrStandard = inVideoFormat.getInteger(MediaFormat.KEY_COLOR_STANDARD, 0).takeIf { it != 0 }
+                ?: MediaFormat.COLOR_STANDARD_BT2020
+            val hdrRange = inVideoFormat.getInteger(MediaFormat.KEY_COLOR_RANGE, 0).takeIf { it != 0 }
+                ?: MediaFormat.COLOR_RANGE_LIMITED
+            val hdrStaticInfo = if (hdr != null) inVideoFormat.getByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO)?.duplicate() else null
+
+            val encFormat = MediaFormat.createVideoFormat(outMime, outW, outH).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
                 setInteger(MediaFormat.KEY_BIT_RATE, targetBitrate)
                 setInteger(MediaFormat.KEY_FRAME_RATE, fps.coerceIn(15, 60))
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                if (hdr != null) {
+                    setInteger(MediaFormat.KEY_PROFILE, hdr.profile)
+                    setInteger(MediaFormat.KEY_COLOR_STANDARD, hdrStandard)
+                    setInteger(MediaFormat.KEY_COLOR_TRANSFER, inTransfer)
+                    setInteger(MediaFormat.KEY_COLOR_RANGE, hdrRange)
+                    hdrStaticInfo?.let { setByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO, it.duplicate()) }
+                }
             }
-            encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            encoder = if (hdr != null) MediaCodec.createByCodecName(hdr.name) else MediaCodec.createEncoderByType(outMime)
             encoder.configure(encFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             val encInputSurface = encoder.createInputSurface()
             encoder.start()
 
             stThread = HandlerThread("VeilGl").apply { start() }
-            egl = GlSurfaceTranscoder(encInputSurface, outW, outH, cropLeft, cropTop, cropRight, cropBottom, totalRotation, Handler(stThread.looper))
+            egl = GlSurfaceTranscoder(
+                encInputSurface,
+                outW,
+                outH,
+                cropLeft,
+                cropTop,
+                cropRight,
+                cropBottom,
+                totalRotation,
+                if (hdr != null) inTransfer else 0,
+                Handler(stThread.looper),
+            )
 
             val inMime = inVideoFormat.getString(MediaFormat.KEY_MIME)!!
             // The renderer applies the rotation, which the decoder would otherwise add a second time.
@@ -578,7 +623,22 @@ class VideoEditor(
                     when {
                         idx == MediaCodec.INFO_TRY_AGAIN_LATER -> if (!endOfStream) break
                         idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                            outVideoTrack = muxer.addTrack(encoder.outputFormat)
+                            val outFormat = encoder.outputFormat
+                            if (hdr != null) {
+                                if (outFormat.getInteger(MediaFormat.KEY_COLOR_STANDARD, 0) == 0) {
+                                    outFormat.setInteger(MediaFormat.KEY_COLOR_STANDARD, hdrStandard)
+                                }
+                                if (outFormat.getInteger(MediaFormat.KEY_COLOR_TRANSFER, 0) == 0) {
+                                    outFormat.setInteger(MediaFormat.KEY_COLOR_TRANSFER, inTransfer)
+                                }
+                                if (outFormat.getInteger(MediaFormat.KEY_COLOR_RANGE, 0) == 0) {
+                                    outFormat.setInteger(MediaFormat.KEY_COLOR_RANGE, hdrRange)
+                                }
+                                if (hdrStaticInfo != null && !outFormat.containsKey(MediaFormat.KEY_HDR_STATIC_INFO)) {
+                                    outFormat.setByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO, hdrStaticInfo.duplicate())
+                                }
+                            }
+                            outVideoTrack = muxer.addTrack(outFormat)
                             if (audioTrack >= 0) outAudioTrack = muxer.addTrack(extractor.getTrackFormat(audioTrack))
                             muxer.start()
                             muxerStarted = true
@@ -918,7 +978,54 @@ class VideoEditor(
     }
 }
 
-/** Hardware surface-to-surface OpenGL ES 2.0 renderer applying crop and rotation. */
+private const val EGL_RECORDABLE_ANDROID = 0x3142
+private const val EGL_GL_COLORSPACE_KHR = 0x309D
+private const val EGL_GL_COLORSPACE_BT2020_PQ_EXT = 0x3340
+private const val EGL_GL_COLORSPACE_BT2020_HLG_EXT = 0x3540
+
+private fun isHdrTransfer(transfer: Int) =
+    transfer == MediaFormat.COLOR_TRANSFER_HLG || transfer == MediaFormat.COLOR_TRANSFER_ST2084
+
+private class HdrEncoder(val name: String, val profile: Int, val caps: MediaCodecInfo.VideoCapabilities)
+
+private fun alignSize(size: Int, supported: android.util.Range<Int>, alignment: Int): Int {
+    val step = max(2, alignment)
+    val clamped = size.coerceIn(supported.lower, supported.upper)
+    val aligned = (clamped / step) * step
+    return if (aligned >= supported.lower) aligned else ((supported.lower + step - 1) / step) * step
+}
+
+private fun findHdrEncoder(transfer: Int, width: Int, height: Int): HdrEncoder? {
+    val wantedProfiles = if (transfer == MediaFormat.COLOR_TRANSFER_ST2084) {
+        intArrayOf(
+            MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10,
+            MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10,
+        )
+    } else {
+        intArrayOf(MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10)
+    }
+    val preferredFeature = if (transfer == MediaFormat.COLOR_TRANSFER_HLG) {
+        MediaCodecInfo.CodecCapabilities.FEATURE_HlgEditing
+    } else {
+        MediaCodecInfo.CodecCapabilities.FEATURE_HdrEditing
+    }
+    for (codec in MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos) {
+        if (!codec.isEncoder) continue
+        val caps = runCatching { codec.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_HEVC) }.getOrNull() ?: continue
+        if (!caps.isFeatureSupported(preferredFeature) && !caps.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_HdrEditing)) {
+            continue
+        }
+        val vc = caps.videoCapabilities ?: continue
+        val w = alignSize(width, vc.supportedWidths, vc.widthAlignment)
+        val h = alignSize(height, vc.supportedHeights, vc.heightAlignment)
+        if (!vc.isSizeSupported(w, h)) continue
+        val profile = wantedProfiles.firstOrNull { wanted -> caps.profileLevels.any { it.profile == wanted } } ?: continue
+        return HdrEncoder(codec.name, profile, vc)
+    }
+    return null
+}
+
+/** Hardware surface-to-surface OpenGL ES renderer applying crop, rotation, and optional 10-bit HDR passthrough. */
 private class GlSurfaceTranscoder(
     encoderSurface: Surface,
     private val outW: Int,
@@ -928,11 +1035,12 @@ private class GlSurfaceTranscoder(
     cropR: Float,
     cropB: Float,
     totalRotation: Int,
+    hdrTransfer: Int,
     callbackHandler: Handler,
 ) {
     private val display: EGLDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
-    private val context: EGLContext
-    private val eglSurface: EGLSurface
+    private var context: EGLContext = EGL14.EGL_NO_CONTEXT
+    private var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
     private val textureId: Int
     private val surfaceTexture: SurfaceTexture
     val decoderSurface: Surface
@@ -949,23 +1057,52 @@ private class GlSurfaceTranscoder(
 
     init {
         val ver = IntArray(2)
-        EGL14.eglInitialize(display, ver, 0, ver, 1)
-        val cfgAttribs = intArrayOf(
-            EGL14.EGL_RED_SIZE, 8,
-            EGL14.EGL_GREEN_SIZE, 8,
-            EGL14.EGL_BLUE_SIZE, 8,
-            EGL14.EGL_ALPHA_SIZE, 8,
-            EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
-            0x3142, 1, // EGL_RECORDABLE_ANDROID
-            EGL14.EGL_NONE,
-        )
+        check(EGL14.eglInitialize(display, ver, 0, ver, 1)) { "eglInitialize failed" }
+        val isHdr = hdrTransfer != 0
+        val surfAttribs = if (isHdr) {
+            val exts = EGL14.eglQueryString(display, EGL14.EGL_EXTENSIONS).orEmpty()
+            val (ext, space) = if (hdrTransfer == MediaFormat.COLOR_TRANSFER_HLG) {
+                "EGL_EXT_gl_colorspace_bt2020_hlg" to EGL_GL_COLORSPACE_BT2020_HLG_EXT
+            } else {
+                "EGL_EXT_gl_colorspace_bt2020_pq" to EGL_GL_COLORSPACE_BT2020_PQ_EXT
+            }
+            check("EGL_KHR_gl_colorspace" in exts && ext in exts) { "Missing $ext for HDR export" }
+            intArrayOf(EGL_GL_COLORSPACE_KHR, space, EGL14.EGL_NONE)
+        } else {
+            intArrayOf(EGL14.EGL_NONE)
+        }
+        val cfgAttribs = if (isHdr) {
+            intArrayOf(
+                EGL14.EGL_RED_SIZE, 10,
+                EGL14.EGL_GREEN_SIZE, 10,
+                EGL14.EGL_BLUE_SIZE, 10,
+                EGL14.EGL_ALPHA_SIZE, 2,
+                EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
+                EGL14.EGL_RENDERABLE_TYPE, EGLExt.EGL_OPENGL_ES3_BIT_KHR,
+                EGL14.EGL_NONE,
+            )
+        } else {
+            intArrayOf(
+                EGL14.EGL_RED_SIZE, 8,
+                EGL14.EGL_GREEN_SIZE, 8,
+                EGL14.EGL_BLUE_SIZE, 8,
+                EGL14.EGL_ALPHA_SIZE, 8,
+                EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+                EGL_RECORDABLE_ANDROID, 1,
+                EGL14.EGL_NONE,
+            )
+        }
         val cfgs = arrayOfNulls<EGLConfig>(1)
         val numCfg = IntArray(1)
-        EGL14.eglChooseConfig(display, cfgAttribs, 0, cfgs, 0, 1, numCfg, 0)
-        val ctxAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE)
+        check(EGL14.eglChooseConfig(display, cfgAttribs, 0, cfgs, 0, 1, numCfg, 0) && numCfg[0] > 0 && cfgs[0] != null) {
+            "No matching EGL config for ${if (isHdr) "10-bit HDR" else "SDR"}"
+        }
+        val ctxAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, if (isHdr) 3 else 2, EGL14.EGL_NONE)
         context = EGL14.eglCreateContext(display, cfgs[0], EGL14.EGL_NO_CONTEXT, ctxAttribs, 0)
-        eglSurface = EGL14.eglCreateWindowSurface(display, cfgs[0], encoderSurface, intArrayOf(EGL14.EGL_NONE), 0)
-        EGL14.eglMakeCurrent(display, eglSurface, eglSurface, context)
+        check(context != EGL14.EGL_NO_CONTEXT) { "eglCreateContext failed" }
+        eglSurface = EGL14.eglCreateWindowSurface(display, cfgs[0], encoderSurface, surfAttribs, 0)
+        check(eglSurface != EGL14.EGL_NO_SURFACE) { "eglCreateWindowSurface failed" }
+        check(EGL14.eglMakeCurrent(display, eglSurface, eglSurface, context)) { "eglMakeCurrent failed" }
 
         val tex = IntArray(1)
         GLES20.glGenTextures(1, tex, 0)
@@ -987,33 +1124,64 @@ private class GlSurfaceTranscoder(
 
         val vShader = compileShader(
             GLES20.GL_VERTEX_SHADER,
-            """
-            attribute vec2 aPos;
-            attribute vec2 aTex;
-            uniform mat4 uTexMatrix;
-            varying vec2 vTex;
-            void main() {
-                gl_Position = vec4(aPos, 0.0, 1.0);
-                vTex = (uTexMatrix * vec4(aTex, 0.0, 1.0)).xy;
-            }
-            """.trimIndent(),
+            if (isHdr) {
+                """
+                #version 300 es
+                in vec2 aPos;
+                in vec2 aTex;
+                uniform mat4 uTexMatrix;
+                out vec2 vTex;
+                void main() {
+                    gl_Position = vec4(aPos, 0.0, 1.0);
+                    vTex = (uTexMatrix * vec4(aTex, 0.0, 1.0)).xy;
+                }
+                """.trimIndent()
+            } else {
+                """
+                attribute vec2 aPos;
+                attribute vec2 aTex;
+                uniform mat4 uTexMatrix;
+                varying vec2 vTex;
+                void main() {
+                    gl_Position = vec4(aPos, 0.0, 1.0);
+                    vTex = (uTexMatrix * vec4(aTex, 0.0, 1.0)).xy;
+                }
+                """.trimIndent()
+            },
         )
         val fShader = compileShader(
             GLES20.GL_FRAGMENT_SHADER,
-            """
-            #extension GL_OES_EGL_image_external : require
-            precision mediump float;
-            varying vec2 vTex;
-            uniform samplerExternalOES uTex;
-            void main() {
-                gl_FragColor = texture2D(uTex, vTex);
-            }
-            """.trimIndent(),
+            if (isHdr) {
+                """
+                #version 300 es
+                #extension GL_OES_EGL_image_external_essl3 : require
+                precision highp float;
+                in vec2 vTex;
+                uniform samplerExternalOES uTex;
+                out vec4 fragColor;
+                void main() {
+                    fragColor = texture(uTex, vTex);
+                }
+                """.trimIndent()
+            } else {
+                """
+                #extension GL_OES_EGL_image_external : require
+                precision mediump float;
+                varying vec2 vTex;
+                uniform samplerExternalOES uTex;
+                void main() {
+                    gl_FragColor = texture2D(uTex, vTex);
+                }
+                """.trimIndent()
+            },
         )
         program = GLES20.glCreateProgram().also {
             GLES20.glAttachShader(it, vShader)
             GLES20.glAttachShader(it, fShader)
             GLES20.glLinkProgram(it)
+            val status = IntArray(1)
+            GLES20.glGetProgramiv(it, GLES20.GL_LINK_STATUS, status, 0)
+            check(status[0] == GLES20.GL_TRUE) { "Program link failed: ${GLES20.glGetProgramInfoLog(it)}" }
         }
         aPos = GLES20.glGetAttribLocation(program, "aPos")
         aTex = GLES20.glGetAttribLocation(program, "aTex")
@@ -1051,6 +1219,9 @@ private class GlSurfaceTranscoder(
         val s = GLES20.glCreateShader(type)
         GLES20.glShaderSource(s, src)
         GLES20.glCompileShader(s)
+        val status = IntArray(1)
+        GLES20.glGetShaderiv(s, GLES20.GL_COMPILE_STATUS, status, 0)
+        check(status[0] == GLES20.GL_TRUE) { "Shader compile failed: ${GLES20.glGetShaderInfoLog(s)}" }
         return s
     }
 
@@ -1088,8 +1259,8 @@ private class GlSurfaceTranscoder(
         decoderSurface.release()
         surfaceTexture.release()
         EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
-        EGL14.eglDestroySurface(display, eglSurface)
-        EGL14.eglDestroyContext(display, context)
+        if (eglSurface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(display, eglSurface)
+        if (context != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(display, context)
         EGL14.eglTerminate(display)
     }
 }
