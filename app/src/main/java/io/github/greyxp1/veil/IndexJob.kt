@@ -47,7 +47,10 @@ class IndexJob : JobService() {
         val thread = Thread({
             val done = runCatching { work(id) }.onFailure { Log.w("Veil", "Preparing photo search failed", it) }.getOrDefault(false)
             if (running.remove(id, Thread.currentThread())) {
-                if (id == NEW) watch(this)
+                if (id == NEW) {
+                    watch(this)
+                    if (!done) schedule(this)
+                }
                 jobFinished(params, !done && id != NEW)
             }
         }, "index")
@@ -121,15 +124,25 @@ class IndexJob : JobService() {
             val index = PhotoIndex.get(context)
             var missing = index.missing()
             if (missing.isEmpty()) return true
+            val failed = HashSet<Long>()
+            var retryable = false
             Model(context).Pictures().use { pictures ->
                 TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS).use { reader ->
                     val ahead = Executors.newSingleThreadExecutor()
                     try {
-                        fun read(media: Media) = ahead.submit<Pair<Bitmap?, String>> {
-                            val picture = runCatching { open(context, media) }.getOrNull()
-                            val text = if (picture == null || media.video) "" else runCatching {
+                        fun read(media: Media) = ahead.submit<Pair<Bitmap?, String?>> {
+                            val picture = try {
+                                open(context, media)
+                            } catch (e: Exception) {
+                                Log.w("Veil", "Opening ${media.uri} failed", e)
+                                return@submit null to null
+                            }
+                            val text = if (media.video) "" else try {
                                 Tasks.await(reader.process(InputImage.fromBitmap(picture, 0))).text
-                            }.getOrDefault("")
+                            } catch (e: Exception) {
+                                Log.w("Veil", "Reading text from ${media.uri} failed", e)
+                                null
+                            }
                             picture to text
                         }
                         while (missing.isNotEmpty()) {
@@ -142,9 +155,39 @@ class IndexJob : JobService() {
                                 val (picture, text) = next.get()
                                 // The next one is read while this one is described.
                                 missing.getOrNull(i + 1)?.let { next = read(it) }
-                                index.save(media, picture?.let(pictures::describe), text)
+                                when {
+                                    picture == null -> {
+                                        if (index.fail(media)) retryable = true
+                                        failed += media.id
+                                    }
+                                    text == null -> {
+                                        if (index.fail(media)) {
+                                            retryable = true
+                                            failed += media.id
+                                        } else {
+                                            val vector = try {
+                                                pictures.describe(picture)
+                                            } catch (e: Exception) {
+                                                Log.w("Veil", "Describing ${media.uri} failed", e)
+                                                null
+                                            }
+                                            if (vector != null) index.save(media, vector, "") else failed += media.id
+                                        }
+                                    }
+                                    else -> {
+                                        val vector = try {
+                                            pictures.describe(picture)
+                                        } catch (e: Exception) {
+                                            Log.w("Veil", "Describing ${media.uri} failed", e)
+                                            if (index.fail(media)) retryable = true
+                                            failed += media.id
+                                            continue
+                                        }
+                                        index.save(media, vector, text)
+                                    }
+                                }
                             }
-                            missing = index.missing()
+                            missing = index.missing().filter { it.id !in failed }
                         }
                     } finally {
                         ahead.shutdown()
@@ -152,7 +195,7 @@ class IndexJob : JobService() {
                     }
                 }
             }
-            return true
+            return !retryable
         }
 
         private fun open(context: Context, media: Media): Bitmap =

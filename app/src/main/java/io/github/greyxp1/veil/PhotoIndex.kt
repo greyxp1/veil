@@ -17,6 +17,7 @@ import kotlin.math.max
 import kotlin.math.sqrt
 
 private const val LIMIT = 1000
+private const val MAX_TRIES = 3
 
 // How long the model stays loaded after a search.
 private const val REST_MS = 60_000L
@@ -42,7 +43,7 @@ private val KINDS = mapOf(
 
 /** What each photo and video shows and the text in it, kept private to Veil. */
 class PhotoIndex private constructor(private val context: Context) :
-    SQLiteOpenHelper(context, File(context.noBackupFilesDir, "photos.db").path, null, 1) {
+    SQLiteOpenHelper(context, File(context.noBackupFilesDir, "photos.db").path, null, 2) {
     private class Vectors(val ids: LongArray, val values: FloatArray)
 
     private val model = Model(context)
@@ -52,12 +53,14 @@ class PhotoIndex private constructor(private val context: Context) :
     private val rest = Runnable { thread { rest() } }
 
     override fun onCreate(db: SQLiteDatabase) {
-        db.execSQL("CREATE TABLE photos(id INTEGER PRIMARY KEY, modified INTEGER NOT NULL, vector BLOB)")
+        db.execSQL("CREATE TABLE photos(id INTEGER PRIMARY KEY, modified INTEGER NOT NULL, vector BLOB, tries INTEGER NOT NULL DEFAULT 0)")
         db.execSQL("CREATE VIRTUAL TABLE texts USING fts4(content, tokenize=unicode61)")
         db.execSQL("CREATE TABLE library(version TEXT NOT NULL)")
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, old: Int, new: Int) = Unit
+    override fun onUpgrade(db: SQLiteDatabase, old: Int, new: Int) {
+        if (old < 2) db.execSQL("ALTER TABLE photos ADD COLUMN tries INTEGER NOT NULL DEFAULT 0")
+    }
 
     /** Drops entries of files that are gone and returns the files that still need one, newest first. */
     fun missing(): List<Media> {
@@ -70,12 +73,17 @@ class PhotoIndex private constructor(private val context: Context) :
             insert("library", null, ContentValues().apply { put("version", version) })
         }
         val rows = queryMedia(context.contentResolver)
-        val done = HashMap<Long, Long>()
-        db.rawQuery("SELECT id, modified FROM photos", null).use { while (it.moveToNext()) done[it.getLong(0)] = it.getLong(1) }
+        val done = HashMap<Long, Pair<Long, Int>>()
+        db.rawQuery("SELECT id, modified, tries FROM photos", null).use {
+            while (it.moveToNext()) done[it.getLong(0)] = it.getLong(1) to it.getInt(2)
+        }
         val gone = done.keys - rows.mapTo(HashSet()) { it.id }
         if (gone.isNotEmpty()) db.transaction { gone.forEach { remove(it) } }
         if (gone.isNotEmpty() || known != version) synchronized(this) { vectors = null }
-        return rows.filter { done[it.id] != it.modified }
+        return rows.filter {
+            val entry = done[it.id]
+            entry == null || entry.first != it.modified || entry.second in 1 until MAX_TRIES
+        }
     }
 
     private fun SQLiteDatabase.remove(id: Long) {
@@ -91,6 +99,7 @@ class PhotoIndex private constructor(private val context: Context) :
                 put("id", media.id)
                 put("modified", media.modified)
                 put("vector", vector?.let { ByteBuffer.allocate(it.size * 4).order(ByteOrder.nativeOrder()).apply { asFloatBuffer().put(it) }.array() })
+                put("tries", 0)
             })
             if (text.isNotEmpty()) insertOrThrow("texts", null, ContentValues().apply {
                 put("docid", media.id)
@@ -100,7 +109,26 @@ class PhotoIndex private constructor(private val context: Context) :
         synchronized(this) { vectors = null }
     }
 
-    fun count() = readableDatabase.compileStatement("SELECT COUNT(*) FROM photos").use { it.simpleQueryForLong().toInt() }
+    /** Records a failed indexing attempt for [media] and returns whether it should be retried later. */
+    fun fail(media: Media): Boolean {
+        var tries = 1
+        writableDatabase.transaction {
+            rawQuery("SELECT modified, tries FROM photos WHERE id = ?", arrayOf(media.id.toString())).use {
+                if (it.moveToFirst() && it.getLong(0) == media.modified) tries = it.getInt(1) + 1
+            }
+            remove(media.id)
+            insertOrThrow("photos", null, ContentValues().apply {
+                put("id", media.id)
+                put("modified", media.modified)
+                putNull("vector")
+                put("tries", tries)
+            })
+        }
+        synchronized(this) { vectors = null }
+        return tries < MAX_TRIES
+    }
+
+    fun count() = readableDatabase.compileStatement("SELECT COUNT(*) FROM photos WHERE tries = 0 OR tries >= $MAX_TRIES").use { it.simpleQueryForLong().toInt() }
 
     /** The IDs of photos and videos that show [text] and of those with it written in them, in turn, best and newest first. */
     fun search(text: String): Set<Long> {
