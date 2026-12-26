@@ -3,6 +3,10 @@ package io.github.greyxp1.veil
 import android.content.Context
 import android.provider.MediaStore
 import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 
 private const val KEEP_MS = 30L * 24 * 60 * 60_000
 
@@ -40,9 +44,23 @@ class Versions(context: Context) {
     fun undo(id: Long, file: File): File? {
         dropUnchanged(id, file)
         val copy = list(id).lastOrNull() ?: return null
-        copy.copyTo(file, overwrite = true)
-        file.setLastModified(copy.lastModified())
-        val target = File(file.parentFile, original(copy))
+        val parent = file.parentFile ?: throw IOException("No parent directory for $file")
+        val ext = file.extension.takeIf { it.isNotEmpty() && it.length <= 16 && it.all(Char::isLetterOrDigit) }
+        val staged = File.createTempFile(".veil_undo_", if (ext != null) ".$ext" else ".tmp", parent)
+        try {
+            copy.inputStream().use { input ->
+                FileOutputStream(staged).use { output ->
+                    input.copyTo(output)
+                    output.fd.sync()
+                }
+            }
+            staged.setLastModified(copy.lastModified())
+            Files.move(staged.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+        } catch (t: Throwable) {
+            staged.delete()
+            throw t
+        }
+        val target = File(parent, original(copy))
         val named = if (target == file || target.exists() || !file.renameTo(target)) file else target
         copy.delete()
         return named

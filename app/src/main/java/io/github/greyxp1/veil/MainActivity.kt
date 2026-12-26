@@ -975,10 +975,15 @@ class MainActivity : AppCompatActivity() {
                 val busy = BusyProgress("Undoing edit…")
                 Ops.run {
                     val result = runCatching { versions.undo(media.id, file) }.onFailure { Log.w("Veil", "Undoing the edit of $file failed", it) }
-                    scanPaths(listOfNotNull(file.path, result.getOrNull()?.path))
+                    val restored = result.getOrNull()
+                    if (restored != null) {
+                        scanPaths(listOf(file.path, restored.path))
+                        queryMedia(contentResolver, "relative_path = ? AND _display_name = ?", arrayOf(media.path, restored.name))
+                            .firstOrNull()?.let { versions.move(media.id, it.id) }
+                    }
                     busy.dismiss()
                     runOnUiThread {
-                        toast(if (result.isFailure) "Couldn't undo the edit" else if (result.getOrNull() == null) "Nothing to undo" else "Undid edit")
+                        toast(if (result.isFailure) "Couldn't undo the edit" else if (restored == null) "Nothing to undo" else "Undid edit")
                         showEdit()
                     }
                 }
