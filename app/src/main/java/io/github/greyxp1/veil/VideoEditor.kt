@@ -39,6 +39,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import com.google.android.material.button.MaterialButton
 import java.io.File
+import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Locale
@@ -375,14 +376,35 @@ class VideoEditor(
         cropOverlay.invalidate()
     }
 
-    /** Runs the edit (lossless mux when uncropped, hardware GL transcode when cropped) to [outFile]. */
+    /** Runs the edit to [outFile], copying the frames when they allow it and re-encoding them otherwise. */
     fun saveTo(outFile: File, onProgress: (Int) -> Unit) {
         val startUs = startMs * 1000L
         val endUs = (if (endMs > startMs) endMs else durationMs) * 1000L
-        if (!isCropped()) {
+        if (!isCropped() && canCopyFrom(startUs)) {
             transcodeLossless(outFile, startUs, endUs, (srcRotation + extraRotation) % 360, muted, onProgress)
         } else {
-            transcodeCropped(outFile, startUs, endUs, (srcRotation + extraRotation) % 360, muted, onProgress)
+            reencode(outFile, startUs, endUs, (srcRotation + extraRotation) % 360, muted, onProgress)
+        }
+    }
+
+    /**
+     * Whether to copy frames from [startUs], which includes everything since the keyframe before it. That is at most one
+     * extra frame, except in HDR videos, which re-encoding would turn into SDR with the wrong colors.
+     */
+    private fun canCopyFrom(startUs: Long): Boolean {
+        val extractor = MediaExtractor()
+        try {
+            extractor.setDataSource(activity, media.uri, null)
+            val track = (0 until extractor.trackCount).firstOrNull {
+                extractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME).orEmpty().startsWith("video/")
+            } ?: throw IOException("No video track")
+            val transfer = extractor.getTrackFormat(track).getInteger(MediaFormat.KEY_COLOR_TRANSFER, 0)
+            if (transfer == MediaFormat.COLOR_TRANSFER_HLG || transfer == MediaFormat.COLOR_TRANSFER_ST2084) return true
+            extractor.selectTrack(track)
+            extractor.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+            return extractor.sampleTime >= startUs - 34_000
+        } finally {
+            extractor.release()
         }
     }
 
@@ -475,7 +497,7 @@ class VideoEditor(
         return out
     }
 
-    private fun transcodeCropped(
+    private fun reencode(
         outFile: File,
         startUs: Long,
         endUs: Long,
