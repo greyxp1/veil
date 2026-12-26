@@ -391,6 +391,8 @@ class VideoEditor(
     ) {
         val extractor = MediaExtractor()
         var muxer: MediaMuxer? = null
+        var muxerStarted = false
+        var muxerStopped = false
         try {
             extractor.setDataSource(activity, media.uri, null)
             var videoTrack = -1
@@ -407,6 +409,7 @@ class VideoEditor(
             val outVideo = muxer.addTrack(extractor.getTrackFormat(videoTrack))
             val outAudio = if (audioTrack >= 0) muxer.addTrack(extractor.getTrackFormat(audioTrack)) else -1
             muxer.start()
+            muxerStarted = true
 
             val buf = ByteBuffer.allocate(1024 * 1024)
             val info = MediaCodec.BufferInfo()
@@ -450,9 +453,11 @@ class VideoEditor(
                     extractor.advance()
                 }
             }
+            muxerStopped = true
+            muxer.stop()
             onProgress(100)
         } finally {
-            runCatching { muxer?.stop() }
+            if (muxerStarted && !muxerStopped) runCatching { muxer?.stop() }
             runCatching { muxer?.release() }
             runCatching { extractor.release() }
         }
@@ -484,6 +489,8 @@ class VideoEditor(
         var muxer: MediaMuxer? = null
         var egl: GlSurfaceTranscoder? = null
         var stThread: HandlerThread? = null
+        var muxerStarted = false
+        var muxerStopped = false
 
         try {
             extractor.setDataSource(activity, media.uri, null)
@@ -523,7 +530,6 @@ class VideoEditor(
             muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             var outVideoTrack = -1
             var outAudioTrack = -1
-            var muxerStarted = false
 
             extractor.selectTrack(videoTrack)
             extractor.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
@@ -625,6 +631,9 @@ class VideoEditor(
                     extractor.advance()
                 }
             }
+            check(muxerStarted) { "No video frames encoded" }
+            muxerStopped = true
+            muxer.stop()
             onProgress(100)
         } finally {
             runCatching { decoder?.stop() }
@@ -633,7 +642,7 @@ class VideoEditor(
             runCatching { encoder?.release() }
             runCatching { egl?.release() }
             runCatching { stThread?.quitSafely() }
-            runCatching { muxer?.stop() }
+            if (muxerStarted && !muxerStopped) runCatching { muxer?.stop() }
             runCatching { muxer?.release() }
             runCatching { extractor.release() }
         }
