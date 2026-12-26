@@ -533,18 +533,18 @@ class Viewer(private val activity: MainActivity, val source: Source, private var
             if (video != null) return
             val item = media ?: return
             video = VideoView(context).apply {
-                setOnPreparedListener { mp ->
-                    image.visibility = GONE
+                setOnInfoListener { _, what, _ ->
+                    if (what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) image.visibility = GONE
+                    false
+                }
+                setOnPreparedListener {
                     requestLayout()
-                    mp.setOnInfoListener { _, what, _ ->
-                        if (what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) image.visibility = GONE
-                        false
-                    }
                     start()
                 }
                 setVideoURI(item.uri)
             }
-            addView(video, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT, Gravity.CENTER))
+            // Placed behind the thumbnail so the SurfaceView doesn't punch a black hole before the first frame renders.
+            addView(video, 0, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT, Gravity.CENTER))
         }
 
         fun stop() {
