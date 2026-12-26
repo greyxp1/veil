@@ -23,6 +23,6 @@ The picker applies hide and pin changes the next time it loads.
 
 ## Photo search
 
-Veil finds photos and videos by what they show and the text in photos, in its own search and alongside the picker's stock results. Everything runs on the phone with Google's SigLIP 2 model and ML Kit's text reader. Hidden folders stay out of the results.
+Veil finds photos and videos by what they show and the text in photos, in its own search and alongside the picker's stock results. Everything runs on the phone with Google's SigLIP 2 model and ML Kit's text reader. Find similar in the viewer lists photos and videos that look like the open one. Hidden folders stay out of the results.
 
 The first time it's opened, Veil downloads the 820 MB model over Wi-Fi. Opening it while the phone charges then prepares the library, which takes about two hours for 13,000 photos and keeps going with the screen off. New photos follow soon after they're taken. Settings shows how far it is.

@@ -160,6 +160,7 @@ private const val PICK_TOGGLE = 23
 private const val VIDEO_SAVE = 24
 private const val VIDEO_REPLACE = 25
 private const val UNDO_EDIT = 26
+private const val SIMILAR = 27
 
 /** Media rows matching a selection, loaded as a first page and then the rest, or the rows for fixed [ids] in their order. */
 class Source(
@@ -670,6 +671,21 @@ class MainActivity : AppCompatActivity() {
     private fun openTrash() {
         val src = Source(MEDIA, trashedOnly = true)
         push(Screen(Grid({ emptyList() }, src, empty = "Trash is empty"), "Trash"))
+    }
+
+    private fun findSimilar(viewer: Viewer) {
+        val media = viewer.media ?: return
+        runIo {
+            val ids = runCatching { PhotoIndex.get(this).similar(media.id) }.onFailure { Log.w("Veil", "Finding similar photos failed", it) }.getOrNull()
+            runOnUiThread {
+                if (isDestroyed || stack.lastOrNull()?.view !== viewer) return@runOnUiThread
+                if (ids == null) return@runOnUiThread toast("Not ready for photo search yet")
+                val secret = stack.any { it.hidden }
+                val source = Source(if (secret) MEDIA else visibleSelection(), if (secret) null else visibleArgs(), ids)
+                viewer.stop()
+                push(Screen(Grid({ emptyList() }, source, empty = "Nothing similar"), "Similar", hidden = secret))
+            }
+        }
     }
 
     private fun restoreFromTrash(items: List<Media>) {
@@ -1872,6 +1888,7 @@ class MainActivity : AppCompatActivity() {
         }
         if (stack.isEmpty()) return finish()
         show(-1)
+        (stack.last().view as? Viewer)?.refresh()
         // The closed screen slides out over the one below.
         holder.overlay.add(top.view)
         top.view.animate().alpha(0f).translationX(top.view.translationX + dp(48)).setDuration(150)
@@ -2137,6 +2154,9 @@ class MainActivity : AppCompatActivity() {
         }
         when (val view = (top.view as? Home)?.grid ?: top.view) {
             is Viewer -> {
+                if (!view.source.trashedOnly && (view.media?.id ?: -1) >= 0) {
+                    menu.add(0, SIMILAR, 0, "Find similar").setIcon(R.drawable.ic_similar).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
+                }
                 if (!view.source.trashedOnly && view.media?.let { versions.has(it.id) } == true) {
                     menu.add(0, UNDO_EDIT, 0, "Undo edit").setIcon(R.drawable.ic_undo).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
                 }
@@ -2190,6 +2210,7 @@ class MainActivity : AppCompatActivity() {
             UNDO -> doUndo()
             UNDO_EDIT -> (stack.last().view as? Viewer)?.media?.let(::undoEdit)
             REDO -> doRedo()
+            SIMILAR -> (stack.last().view as? Viewer)?.let(::findSimilar)
             TRASH -> openTrash()
             EMPTY_TRASH -> activeGrid()?.source?.let(::emptyTrash)
             NEW_FOLDER -> stack.last().parent?.let(::createFolder)

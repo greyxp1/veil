@@ -14,6 +14,7 @@ import java.nio.ByteOrder
 import kotlin.concurrent.thread
 import kotlin.math.exp
 import kotlin.math.max
+import kotlin.math.sqrt
 
 private const val LIMIT = 1000
 
@@ -26,6 +27,9 @@ private const val BIAS = -16.77f
 
 // Real matches often score this low, but pictures of anything else score lower still.
 private const val MATCH = 0.0002f
+
+// How close photos have to be to count as similar, from -1 to 1.
+private const val SIMILAR = 0.4f
 
 // The model rates photos of a cat far lower for "animal" than for "cat", so broad words also look for what they cover.
 private val KINDS = mapOf(
@@ -117,8 +121,7 @@ class PhotoIndex private constructor(private val context: Context) :
 
     @Synchronized
     private fun shows(text: String): List<Long> {
-        handler.removeCallbacks(rest)
-        handler.postDelayed(rest, REST_MS)
+        restLater()
         val describer = words ?: model.Words().also { words = it }
         val queries = (listOf(text) + KINDS[text.lowercase().removeSuffix("s")].orEmpty()).map(describer::describe)
         val size = queries[0].size
@@ -133,6 +136,37 @@ class PhotoIndex private constructor(private val context: Context) :
             1 / (1 + exp(-(closest * SCALE + BIAS)))
         }
         return chances.indices.filter { chances[it] >= MATCH }.sortedByDescending { chances[it] }.take(LIMIT).map { vectors.ids[it] }
+    }
+
+    /** The IDs of photos and videos that look like the one with [id], closest first, or null while it isn't prepared yet. */
+    @Synchronized
+    fun similar(id: Long): List<Long>? {
+        restLater()
+        val size = readableDatabase.rawQuery("SELECT length(vector) FROM photos WHERE id = $id AND vector IS NOT NULL", null)
+            .use { if (it.moveToFirst()) it.getInt(0) / 4 else return null }
+        val (ids, values) = (vectors ?: load(size).also { vectors = it }).run { ids to values }
+        // Photos all share some of their description, so only how they differ from the average is compared.
+        val average = FloatArray(size)
+        for (i in values.indices) average[i % size] += values[i] / ids.size
+        val start = ids.indexOf(id) * size
+        val own = FloatArray(size) { values[start + it] - average[it] }
+        val closeness = FloatArray(ids.size) { row ->
+            var product = 0f
+            var length = 0f
+            for (i in own.indices) {
+                val value = values[row * size + i] - average[i]
+                product += value * own[i]
+                length += value * value
+            }
+            product / sqrt(length)
+        }
+        val needed = SIMILAR * closeness[start / size]
+        return ids.indices.filter { closeness[it] >= needed && ids[it] != id }.sortedByDescending { closeness[it] }.take(LIMIT).map { ids[it] }
+    }
+
+    private fun restLater() {
+        handler.removeCallbacks(rest)
+        handler.postDelayed(rest, REST_MS)
     }
 
     private fun load(size: Int): Vectors = readableDatabase.rawQuery("SELECT id, vector FROM photos WHERE vector IS NOT NULL", null).use {
