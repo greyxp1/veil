@@ -547,6 +547,7 @@ class MainActivity : AppCompatActivity() {
             while (stack.size > first) {
                 val screen = stack.removeAt(stack.size - 1)
                 (screen.view as? Viewer)?.stop()
+                (screen.view as? VideoEditor)?.stop()
             }
             if (stack.isEmpty()) return finish()
             show()
