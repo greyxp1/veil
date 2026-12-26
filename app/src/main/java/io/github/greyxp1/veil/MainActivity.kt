@@ -514,6 +514,7 @@ class MainActivity : AppCompatActivity() {
             source.more = false
             val secret = items.any { isHidden(it.path) }
             runOnUiThread {
+                if (isDestroyed) return@runOnUiThread
                 val view = { push(Screen(Viewer(this, source, 0), hidden = secret)) }
                 if (secret) requireUnlock(::finish, force = true, action = view) else view()
             }
@@ -696,6 +697,7 @@ class MainActivity : AppCompatActivity() {
             val values = ContentValues().apply { put(MediaStore.MediaColumns.IS_TRASHED, 0) }
             val ok = items.count { m -> runCatching { contentResolver.update(m.uri, values, null, null) > 0 }.getOrDefault(false) }
             runOnUiThread {
+                if (isDestroyed) return@runOnUiThread
                 if (ok < items.size) toast("Couldn't restore some files")
                 reload()
             }
@@ -715,6 +717,7 @@ class MainActivity : AppCompatActivity() {
                     sweep(items.map { it.path })
                     for (id in ids) versions.forget(id)
                     runOnUiThread {
+                        if (isDestroyed) return@runOnUiThread
                         if (ok < items.size) toast("Couldn't delete some files")
                         reload()
                     }
@@ -726,6 +729,7 @@ class MainActivity : AppCompatActivity() {
     private fun emptyTrash(source: Source) = Ops.run {
         val allTrashed = runCatching { source.fetchAll(contentResolver) }.getOrDefault(emptyList())
         runOnUiThread {
+            if (isDestroyed || isFinishing) return@runOnUiThread
             if (allTrashed.isEmpty()) toast("Trash is empty") else deleteForever(allTrashed)
         }
     }
@@ -800,7 +804,7 @@ class MainActivity : AppCompatActivity() {
             if (!picking) {
                 runCatching { index.addEmptyFolders(storage, loaded) }.onFailure { Log.w("Veil", "Listing folders failed", it) }
                 show(index)
-                runOnUiThread { if (generation == indexGeneration) closeRemoved() }
+                runOnUiThread { if (!isDestroyed && generation == indexGeneration) closeRemoved() }
             }
         }
     }
@@ -984,6 +988,7 @@ class MainActivity : AppCompatActivity() {
                     }
                     busy.dismiss()
                     runOnUiThread {
+                        if (isDestroyed) return@runOnUiThread
                         toast(if (result.isFailure) "Couldn't undo the edit" else if (restored == null) "Nothing to undo" else "Undid edit")
                         showEdit()
                     }
@@ -1036,6 +1041,7 @@ class MainActivity : AppCompatActivity() {
             val err = runCatching {
                 editor.saveTo(tmp) { pct ->
                     runOnUiThread {
+                        if (isDestroyed) return@runOnUiThread
                         bar.setProgressCompat(pct, true)
                         label.text = "Saving video… $pct%"
                     }
@@ -1059,6 +1065,7 @@ class MainActivity : AppCompatActivity() {
             if (err != null) tmp.delete()
             runOnUiThread {
                 runCatching { dlg.dismiss() }
+                if (isDestroyed) return@runOnUiThread
                 if (err != null) {
                     Log.e("Veil", "Video save failed", err)
                     toast("Couldn't save video")
@@ -1811,6 +1818,7 @@ class MainActivity : AppCompatActivity() {
                 val emptied = items.map { it.path } + chosen.map { it.path }
                 sweep(emptied)
                 runOnUiThread {
+                    if (isDestroyed) return@runOnUiThread
                     if (trashedUris.isNotEmpty()) {
                         val restore = {
                             Ops.run {
@@ -3277,7 +3285,7 @@ class MainActivity : AppCompatActivity() {
                 runIo {
                     val allItems = runCatching { src.fetchAll(contentResolver) }.getOrNull()
                     runOnUiThread {
-                        if (gen != src.generation) return@runOnUiThread
+                        if (isDestroyed || gen != src.generation) return@runOnUiThread
                         if (allItems != null) {
                             src.items.clear()
                             src.items += allItems
