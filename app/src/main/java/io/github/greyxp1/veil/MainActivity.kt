@@ -161,6 +161,10 @@ private const val VIDEO_SAVE = 24
 private const val VIDEO_REPLACE = 25
 private const val UNDO_EDIT = 26
 private const val SIMILAR = 27
+private const val PHOTO_UNDO = 28
+private const val PHOTO_REDO = 29
+private const val PHOTO_SAVE = 30
+private const val PHOTO_COPY = 31
 
 /** Media rows matching a selection, loaded as a first page and then the rest, or the rows for fixed [ids] in their order. */
 class Source(
@@ -946,6 +950,14 @@ class MainActivity : AppCompatActivity() {
             push(Screen(VideoEditor(this, media), title = "Edit video", hidden = stack.lastOrNull()?.hidden == true))
             return
         }
+        val top = stack.last()
+        val source = (top.view as? Viewer)?.source ?: activeGrid()?.source
+        if (media.id >= 0 && media.editablePhoto && source?.trashedOnly != true) {
+            push(Screen(PhotoEditor(this, media), title = "Edit photo", hidden = top.hidden))
+        } else editExternally(media)
+    }
+
+    private fun editExternally(media: Media) {
         val file = File(storage, media.path + media.name)
         if (media.id < 0 || !file.exists()) return openEditor(media)
         Ops.run {
@@ -1015,35 +1027,46 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun saveEditedVideo(editor: VideoEditor, replace: Boolean) {
+    private fun saveVideo(editor: VideoEditor, replace: Boolean) {
+        editor.stop()
+        saveEdited(editor, editor.media, replace, "mp4", editor::saveTo)
+    }
+
+    private fun savePhoto(editor: PhotoEditor, replace: Boolean) {
         val media = editor.media
-        val dir = if (media.path.isNotEmpty()) File(storage, media.path) else File(storage, "Movies/")
+        val extension = if (media.writableExif) media.name.substringAfterLast('.', "jpg") else "jpg"
+        saveEdited(editor, media, replace, extension) { out, _ -> editor.saveTo(out, File(storage, media.path + media.name)) }
+    }
+
+    /** Writes what [editor] did to [media] over the original, or to a copy with [extension] next to it. */
+    private fun saveEdited(editor: View, media: Media, replace: Boolean, extension: String, write: (File, (Int) -> Unit) -> Unit) {
+        val kind = if (media.video) "video" else "photo"
+        val dir = File(storage, media.path.ifEmpty { if (media.video) "Movies/" else "Pictures/" })
         dir.mkdirs()
-        val origName = media.name.ifEmpty { "video.mp4" }
+        val origName = media.name.ifEmpty { "$kind.$extension" }
         val base = origName.substringBeforeLast('.')
         val target = if (replace && media.path.isNotEmpty() && media.name.isNotEmpty()) {
             File(dir, origName)
         } else {
-            var candidate = File(dir, "${base}_edited.mp4")
+            var candidate = File(dir, "${base}_edited.$extension")
             var n = 2
-            while (candidate.exists()) candidate = File(dir, "${base}_edited_${n++}.mp4")
+            while (candidate.exists()) candidate = File(dir, "${base}_edited_${n++}.$extension")
             candidate
         }
-        val tmp = File(dir, ".veil_edit_${System.currentTimeMillis()}.mp4")
-        editor.stop()
+        val tmp = File(dir, ".veil_edit_${System.currentTimeMillis()}.$extension")
 
         val box = layoutInflater.inflate(R.layout.progress, root, false)
-        val bar = box.findViewById<LinearProgressIndicator>(R.id.bar)
-        val label = box.findViewById<TextView>(R.id.label).apply { text = "Saving video…" }
+        val bar = box.findViewById<LinearProgressIndicator>(R.id.bar).apply { isIndeterminate = !media.video }
+        val label = box.findViewById<TextView>(R.id.label).apply { text = "Saving $kind…" }
         val dlg = MaterialAlertDialogBuilder(this).setView(box).setCancelable(false).show()
 
         Ops.run {
             val err = runCatching {
-                editor.saveTo(tmp) { pct ->
+                write(tmp) { pct ->
                     runOnUiThread {
                         if (isDestroyed) return@runOnUiThread
                         bar.setProgressCompat(pct, true)
-                        label.text = "Saving video… $pct%"
+                        label.text = "Saving $kind… $pct%"
                     }
                 }
                 val replacing = replace && media.id >= 0 && target.exists()
@@ -1052,8 +1075,10 @@ class MainActivity : AppCompatActivity() {
                     tmp.writeInto(target)
                     tmp.delete()
                 }
+                // MediaStore compares timestamps at second precision, even for consecutive edits.
+                if (replacing && target.lastModified() / 1000 == media.modified) target.setLastModified((media.modified - 1) * 1000)
                 val latch = CountDownLatch(1)
-                MediaScannerConnection.scanFile(applicationContext, arrayOf(target.absolutePath), arrayOf("video/mp4")) { _, _ ->
+                MediaScannerConnection.scanFile(applicationContext, arrayOf(target.absolutePath), if (media.video) arrayOf("video/mp4") else null) { _, _ ->
                     latch.countDown()
                 }
                 latch.await(5, TimeUnit.SECONDS)
@@ -1067,12 +1092,12 @@ class MainActivity : AppCompatActivity() {
                 runCatching { dlg.dismiss() }
                 if (isDestroyed) return@runOnUiThread
                 if (err != null) {
-                    Log.e("Veil", "Video save failed", err)
-                    toast("Couldn't save video")
+                    Log.e("Veil", "Saving $kind failed", err)
+                    toast("Couldn't save $kind")
                 } else {
-                    toast(if (replace) "Replaced video" else "Saved ${target.name}")
+                    toast(if (replace) "${if (media.video) "Replaced" else "Saved"} $kind" else "Saved ${target.name}")
                     if (stack.lastOrNull()?.view === editor) pop()
-                    reload()
+                    showEdit()
                 }
             }
         }
@@ -1873,7 +1898,7 @@ class MainActivity : AppCompatActivity() {
         return kept
     }
 
-    private fun toast(text: String, action: String? = null, run: () -> Unit = {}) {
+    fun toast(text: String, action: String? = null, run: () -> Unit = {}) {
         Snackbar.make(root, text, if (action == null) Snackbar.LENGTH_SHORT else UNDO_MS).setAnchorView(actions)
             .setAction(action) { run() }.show()
     }
@@ -1914,8 +1939,24 @@ class MainActivity : AppCompatActivity() {
         if (viewer?.dismissInfo() == true) return
         val grid = activeGrid()
         if (grid?.selecting == true) return grid.clearSelection()
-        pop()
-        closeRemoved()
+        leave {
+            pop()
+            closeRemoved()
+        }
+    }
+
+    /** Runs [close] unless that would lose changes to a photo, which has to be confirmed first. */
+    private fun leave(close: () -> Unit) {
+        val editor = stack.last().view as? PhotoEditor
+        if (editor?.changed != true) return close()
+        // The back gesture has already shrunk the editor.
+        editor.clipToOutline = false
+        show()
+        MaterialAlertDialogBuilder(this)
+            .setMessage("Discard your changes to this photo?")
+            .setNegativeButton("Keep editing", null)
+            .setPositiveButton("Discard") { _, _ -> if (stack.lastOrNull()?.view === editor) close() }
+            .show()
     }
 
     /** Takes over back only when it should do something other than leave Veil. */
@@ -1962,7 +2003,7 @@ class MainActivity : AppCompatActivity() {
     /** Rebuilds the app bar and the floating toolbar for what's on the screen. */
     fun refreshMenu() {
         val top = stack.lastOrNull() ?: return
-        val overMedia = top.view is Viewer || top.view is VideoEditor
+        val overMedia = top.view is Viewer || top.view is PhotoEditor || top.view is VideoEditor
         showToolbar(overMedia)
         val grid = activeGrid()
         val selecting = grid?.selecting == true
@@ -1990,7 +2031,7 @@ class MainActivity : AppCompatActivity() {
             else -> null
         }
         toolbar.navigationContentDescription = if (selecting) "Clear selection" else "Back"
-        toolbar.setNavigationOnClickListener { if (activeGrid()?.selecting == true) activeGrid()?.clearSelection() else pop() }
+        toolbar.setNavigationOnClickListener { if (activeGrid()?.selecting == true) activeGrid()?.clearSelection() else leave(::pop) }
         toolbar.menu.clear()
         if (selecting) grid!!.fillMenu(toolbar.menu) else fillMenu(toolbar.menu)
         toolbar.animate().alpha(if (chrome) 1f else 0f).setDuration(150)
@@ -2195,6 +2236,17 @@ class MainActivity : AppCompatActivity() {
                     menu.add(0, SETTINGS, 0, "Settings")
                 }
             }
+            is PhotoEditor -> {
+                fun step(id: Int, title: String, icon: Int, enabled: Boolean) = menu.add(0, id, 0, title).apply {
+                    setIcon(toolbar.context.getDrawable(icon)!!.mutate().apply { alpha = if (enabled) 255 else 97 })
+                    isEnabled = enabled
+                    setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
+                }
+                step(PHOTO_UNDO, "Undo", R.drawable.ic_undo, view.canUndo)
+                step(PHOTO_REDO, "Redo", R.drawable.ic_redo, view.canRedo)
+                menu.add(0, PHOTO_SAVE, 0, "Save").setEnabled(view.changed).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
+                if (view.media.writableExif) menu.add(0, PHOTO_COPY, 0, "Save a copy").setEnabled(view.changed)
+            }
             is VideoEditor -> {
                 menu.add(0, VIDEO_SAVE, 0, "Save").setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
                 if (view.media.path.isNotEmpty()) menu.add(0, VIDEO_REPLACE, 0, "Replace original")
@@ -2213,8 +2265,8 @@ class MainActivity : AppCompatActivity() {
         when (id) {
             SEARCH -> openSearch()
             PICK_TOGGLE -> (stack.lastOrNull()?.view as? Viewer)?.media?.let(::togglePick)
-            VIDEO_SAVE -> (stack.lastOrNull()?.view as? VideoEditor)?.let { saveEditedVideo(it, replace = false) }
-            VIDEO_REPLACE -> (stack.lastOrNull()?.view as? VideoEditor)?.let { saveEditedVideo(it, replace = true) }
+            VIDEO_SAVE -> (stack.lastOrNull()?.view as? VideoEditor)?.let { saveVideo(it, replace = false) }
+            VIDEO_REPLACE -> (stack.lastOrNull()?.view as? VideoEditor)?.let { saveVideo(it, replace = true) }
             PICK_DONE -> {
                 val viewer = stack.lastOrNull()?.view as? Viewer
                 if (!pickMulti && viewer?.media != null) finishPick(listOf(viewer.media!!))
@@ -2222,6 +2274,9 @@ class MainActivity : AppCompatActivity() {
             }
             SETTINGS -> push(Screen(settingsView(), "Settings"))
             UNDO -> doUndo()
+            PHOTO_UNDO -> (stack.last().view as? PhotoEditor)?.undo()
+            PHOTO_REDO -> (stack.last().view as? PhotoEditor)?.redo()
+            PHOTO_SAVE, PHOTO_COPY -> (stack.last().view as? PhotoEditor)?.let { savePhoto(it, replace = id == PHOTO_SAVE && it.media.writableExif) }
             UNDO_EDIT -> (stack.last().view as? Viewer)?.media?.let(::undoEdit)
             REDO -> doRedo()
             SIMILAR -> (stack.last().view as? Viewer)?.let(::findSimilar)

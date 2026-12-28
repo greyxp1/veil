@@ -8,7 +8,6 @@ import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.SurfaceTexture
-import android.graphics.drawable.GradientDrawable
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
@@ -29,12 +28,10 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
 import android.view.Gravity
-import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.TextureView
 import android.view.View
-import android.view.WindowInsets
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -69,12 +66,6 @@ class VideoEditor(
     private var extraRotation = 0
     private var muted = false
 
-    // Normalized crop rect in displayed (rotated) coordinates [0, 1].
-    private var cropLeft = 0f
-    private var cropTop = 0f
-    private var cropRight = 1f
-    private var cropBottom = 1f
-
     private var player: MediaPlayer? = null
     private var surface: Surface? = null
     private var playing = false
@@ -82,7 +73,7 @@ class VideoEditor(
 
     private val previewStage = FrameLayout(context)
     private val textureView = TextureView(context)
-    private val cropOverlay = CropOverlay()
+    private val cropFrame = CropFrame(context, ::fittedVideoRect)
     private val trimBar = TrimBar()
     private val timeLabel = TextView(context).apply {
         setTextAppearance(M.style.TextAppearance_Material3_LabelLarge)
@@ -113,50 +104,28 @@ class VideoEditor(
         setBackgroundColor(Color.BLACK)
 
         previewStage.addView(textureView, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-        previewStage.addView(cropOverlay, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        previewStage.addView(cropFrame, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(previewStage, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
 
-        val controls = LinearLayout(context).apply {
-            orientation = VERTICAL
-            background = GradientDrawable().apply {
-                setColor(context.color(M.attr.colorSurfaceContainer))
-                cornerRadius = 28 * dp
-            }
-            setPadding((14 * dp).toInt(), (10 * dp).toInt(), (14 * dp).toInt(), (12 * dp).toInt())
-        }
-
+        val controls = editorPanel(context)
         val btnRow = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER
         }
-        fun pill(label: String, icon: Int, onClick: () -> Unit) =
-            (LayoutInflater.from(context).inflate(R.layout.button_tonal, btnRow, false) as MaterialButton).apply {
-                text = label
-                setIconResource(icon)
-                setOnClickListener { onClick() }
-            }
-
-        val rotateBtn = pill("Rotate", R.drawable.ic_rotate) {
+        val rotateBtn = btnRow.pill("Rotate", R.drawable.ic_rotate) {
             extraRotation = (extraRotation + 90) % 360
-            // Rotate existing crop box 90 degrees clockwise to stay aligned with content.
-            val nl = 1f - cropBottom
-            val nt = cropLeft
-            val nr = 1f - cropTop
-            val nb = cropRight
-            cropLeft = nl; cropTop = nt; cropRight = nr; cropBottom = nb
+            cropFrame.rect = cropFrame.rect.turned()
             updatePreviewTransform()
-            cropOverlay.invalidate()
         }
-        muteBtn = pill("Mute", R.drawable.ic_mute) {
+        muteBtn = btnRow.pill("Mute", R.drawable.ic_mute) {
             muted = !muted
             updateMuteUi()
         }
         muteBtn.isCheckable = true
         muteBtn.isToggleCheckedStateOnClick = false
-        resetCropBtn = pill("Reset crop", R.drawable.ic_crop) {
-            cropLeft = 0f; cropTop = 0f; cropRight = 1f; cropBottom = 1f
+        resetCropBtn = btnRow.pill("Reset crop", R.drawable.ic_crop) {
+            cropFrame.rect = RectF(0f, 0f, 1f, 1f)
             updateCropResetVisibility()
-            cropOverlay.invalidate()
         }.apply { visibility = GONE }
 
         val gap = (10 * dp).toInt()
@@ -184,6 +153,8 @@ class VideoEditor(
             override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
         }
 
+        cropFrame.onChange = ::updateCropResetVisibility
+        cropFrame.onTap = ::togglePlay
         loadMetadata()
     }
 
@@ -194,10 +165,8 @@ class VideoEditor(
         runCatching { player?.setVolume(vol, vol) }
     }
 
-    private fun isCropped() = cropLeft > 0.005f || cropTop > 0.005f || cropRight < 0.995f || cropBottom < 0.995f
-
     private fun updateCropResetVisibility() {
-        resetCropBtn.visibility = if (isCropped()) VISIBLE else GONE
+        resetCropBtn.visibility = if (cropFrame.rect.cropped) VISIBLE else GONE
     }
 
     private fun updateTimeLabel() {
@@ -344,22 +313,8 @@ class VideoEditor(
 
     /** Fitted rect of the rotated video inside previewStage. */
     private fun fittedVideoRect(): RectF {
-        val vw = previewStage.width.toFloat()
-        val vh = previewStage.height.toFloat()
-        if (vw <= 0f || vh <= 0f) return RectF()
-        val pad = 12 * dp
-        // Keeps the crop handles out of reach of the back gesture, which apps can only turn off for a short stretch of each edge.
-        val gestures = rootWindowInsets?.getInsets(WindowInsets.Type.systemGestures())
-        val side = pad + max(gestures?.left ?: 0, gestures?.right ?: 0)
-        val availW = (vw - side * 2).coerceAtLeast(1f)
-        val availH = (vh - pad * 2).coerceAtLeast(1f)
-        val (dw, dh) = effectiveDisplaySize()
-        val scale = min(availW / dw, availH / dh)
-        val outW = dw * scale
-        val outH = dh * scale
-        val cx = vw / 2f
-        val cy = vh / 2f
-        return RectF(cx - outW / 2f, cy - outH / 2f, cx + outW / 2f, cy + outH / 2f)
+        val (w, h) = effectiveDisplaySize()
+        return previewStage.fitPicture(w, h)
     }
 
     private fun updatePreviewTransform() {
@@ -374,14 +329,14 @@ class VideoEditor(
         m.postScale(rectW / vw, rectH / vh, vw / 2f, vh / 2f)
         if (extraRotation != 0) m.postRotate(extraRotation.toFloat(), vw / 2f, vh / 2f)
         textureView.setTransform(m)
-        cropOverlay.invalidate()
+        cropFrame.invalidate()
     }
 
     /** Runs the edit to [outFile], copying the frames when they allow it and re-encoding them otherwise. */
     fun saveTo(outFile: File, onProgress: (Int) -> Unit) {
         val startUs = startMs * 1000L
         val endUs = (if (endMs > startMs) endMs else durationMs) * 1000L
-        if (!isCropped() && canCopyFrom(startUs)) {
+        if (!cropFrame.rect.cropped && canCopyFrom(startUs)) {
             transcodeLossless(outFile, startUs, endUs, (srcRotation + extraRotation) % 360, muted, onProgress)
         } else {
             reencode(outFile, startUs, endUs, (srcRotation + extraRotation) % 360, muted, onProgress)
@@ -538,8 +493,8 @@ class VideoEditor(
             val srcH = if (rawH > 0) rawH else inVideoFormat.getInteger(MediaFormat.KEY_HEIGHT)
             val dispW = if (totalRotation % 180 == 0) srcW else srcH
             val dispH = if (totalRotation % 180 == 0) srcH else srcW
-            val rawOutW = ((dispW * (cropRight - cropLeft)).toInt() and 0x7FFFFFFE).coerceAtLeast(16)
-            val rawOutH = ((dispH * (cropBottom - cropTop)).toInt() and 0x7FFFFFFE).coerceAtLeast(16)
+            val rawOutW = ((dispW * (cropFrame.rect.right - cropFrame.rect.left)).toInt() and 0x7FFFFFFE).coerceAtLeast(16)
+            val rawOutH = ((dispH * (cropFrame.rect.bottom - cropFrame.rect.top)).toInt() and 0x7FFFFFFE).coerceAtLeast(16)
 
             val inTransfer = inVideoFormat.getInteger(MediaFormat.KEY_COLOR_TRANSFER, 0)
             val hdr = if (isHdrTransfer(inTransfer)) {
@@ -585,10 +540,10 @@ class VideoEditor(
                 encInputSurface,
                 outW,
                 outH,
-                cropLeft,
-                cropTop,
-                cropRight,
-                cropBottom,
+                cropFrame.rect.left,
+                cropFrame.rect.top,
+                cropFrame.rect.right,
+                cropFrame.rect.bottom,
                 totalRotation,
                 if (hdr != null) inTransfer else 0,
                 Handler(stThread.looper),
@@ -734,122 +689,6 @@ class VideoEditor(
             if (muxerStarted && !muxerStopped) runCatching { muxer?.stop() }
             runCatching { muxer?.release() }
             runCatching { extractor.release() }
-        }
-    }
-
-    /** Interactive crop frame over the video preview. */
-    private inner class CropOverlay : View(activity) {
-        private val dimPaint = Paint().apply { color = 0x99000000.toInt() }
-        private val borderPaint = Paint().apply {
-            color = Color.WHITE
-            style = Paint.Style.STROKE
-            strokeWidth = 2f * dp
-        }
-        private val handlePaint = Paint().apply {
-            color = Color.WHITE
-            style = Paint.Style.STROKE
-            strokeWidth = 4f * dp
-            strokeCap = Paint.Cap.ROUND
-        }
-        private var dragMode = 0 // 0=none, 1=TL, 2=TR, 3=BL, 4=BR, 5=L, 6=T, 7=R, 8=B, 9=move
-        private var lastX = 0f
-        private var lastY = 0f
-        private var moved = false
-
-        override fun onDraw(canvas: Canvas) {
-            val vr = fittedVideoRect()
-            if (vr.isEmpty) return
-            val l = vr.left + cropLeft * vr.width()
-            val t = vr.top + cropTop * vr.height()
-            val r = vr.left + cropRight * vr.width()
-            val b = vr.top + cropBottom * vr.height()
-
-            if (isCropped()) {
-                canvas.drawRect(vr.left, vr.top, vr.right, t, dimPaint)
-                canvas.drawRect(vr.left, b, vr.right, vr.bottom, dimPaint)
-                canvas.drawRect(vr.left, t, l, b, dimPaint)
-                canvas.drawRect(r, t, vr.right, b, dimPaint)
-            }
-            canvas.drawRect(l, t, r, b, borderPaint)
-
-            val arm = 18f * dp
-            // Corner handles
-            canvas.drawLine(l, t, l + arm, t, handlePaint)
-            canvas.drawLine(l, t, l, t + arm, handlePaint)
-            canvas.drawLine(r, t, r - arm, t, handlePaint)
-            canvas.drawLine(r, t, r, t + arm, handlePaint)
-            canvas.drawLine(l, b, l + arm, b, handlePaint)
-            canvas.drawLine(l, b, l, b - arm, handlePaint)
-            canvas.drawLine(r, b, r - arm, b, handlePaint)
-            canvas.drawLine(r, b, r, b - arm, handlePaint)
-        }
-
-        override fun onTouchEvent(ev: MotionEvent): Boolean {
-            val vr = fittedVideoRect()
-            if (vr.isEmpty) return false
-            val l = vr.left + cropLeft * vr.width()
-            val t = vr.top + cropTop * vr.height()
-            val r = vr.left + cropRight * vr.width()
-            val b = vr.top + cropBottom * vr.height()
-            val hit = 28f * dp
-
-            when (ev.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    lastX = ev.x
-                    lastY = ev.y
-                    moved = false
-                    dragMode = when {
-                        abs(ev.x - l) < hit && abs(ev.y - t) < hit -> 1
-                        abs(ev.x - r) < hit && abs(ev.y - t) < hit -> 2
-                        abs(ev.x - l) < hit && abs(ev.y - b) < hit -> 3
-                        abs(ev.x - r) < hit && abs(ev.y - b) < hit -> 4
-                        abs(ev.x - l) < hit && ev.y in t..b -> 5
-                        abs(ev.y - t) < hit && ev.x in l..r -> 6
-                        abs(ev.x - r) < hit && ev.y in t..b -> 7
-                        abs(ev.y - b) < hit && ev.x in l..r -> 8
-                        isCropped() && ev.x in l..r && ev.y in t..b -> 9
-                        else -> 0
-                    }
-                    return true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val dx = (ev.x - lastX) / vr.width()
-                    val dy = (ev.y - lastY) / vr.height()
-                    if (abs(ev.x - lastX) > 4 * dp || abs(ev.y - lastY) > 4 * dp) moved = true
-                    lastX = ev.x
-                    lastY = ev.y
-                    val minSpan = 0.12f
-                    when (dragMode) {
-                        1 -> { cropLeft = (cropLeft + dx).coerceIn(0f, cropRight - minSpan); cropTop = (cropTop + dy).coerceIn(0f, cropBottom - minSpan) }
-                        2 -> { cropRight = (cropRight + dx).coerceIn(cropLeft + minSpan, 1f); cropTop = (cropTop + dy).coerceIn(0f, cropBottom - minSpan) }
-                        3 -> { cropLeft = (cropLeft + dx).coerceIn(0f, cropRight - minSpan); cropBottom = (cropBottom + dy).coerceIn(cropTop + minSpan, 1f) }
-                        4 -> { cropRight = (cropRight + dx).coerceIn(cropLeft + minSpan, 1f); cropBottom = (cropBottom + dy).coerceIn(cropTop + minSpan, 1f) }
-                        5 -> cropLeft = (cropLeft + dx).coerceIn(0f, cropRight - minSpan)
-                        6 -> cropTop = (cropTop + dy).coerceIn(0f, cropBottom - minSpan)
-                        7 -> cropRight = (cropRight + dx).coerceIn(cropLeft + minSpan, 1f)
-                        8 -> cropBottom = (cropBottom + dy).coerceIn(cropTop + minSpan, 1f)
-                        9 -> {
-                            val w = cropRight - cropLeft
-                            val h = cropBottom - cropTop
-                            cropLeft = (cropLeft + dx).coerceIn(0f, 1f - w)
-                            cropTop = (cropTop + dy).coerceIn(0f, 1f - h)
-                            cropRight = cropLeft + w
-                            cropBottom = cropTop + h
-                        }
-                    }
-                    if (dragMode != 0) {
-                        updateCropResetVisibility()
-                        invalidate()
-                    }
-                    return true
-                }
-                MotionEvent.ACTION_UP -> {
-                    if (!moved && dragMode == 0) togglePlay()
-                    dragMode = 0
-                    return true
-                }
-            }
-            return true
         }
     }
 

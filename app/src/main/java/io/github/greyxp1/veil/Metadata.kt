@@ -153,3 +153,25 @@ private fun setMp4Date(file: File, millis: Long) = RandomAccessFile(file, "rw").
     }
     walk(0, out.length())
 }
+
+// What describes the encoded picture rather than the photo, which the new file has its own values for.
+private val PICTURE_TAGS = Regex(
+    "Orientation|Xmp|MakerNote|ImageWidth|ImageLength|Pixel.Dimension|Thumbnail.*|JPEGInterchangeFormat.*|Strip.*|RowsPerStrip|" +
+        "Compression|BitsPerSample|SamplesPerPixel|PhotometricInterpretation|PlanarConfiguration|YCbCr.*|TransferFunction|ColorSpace|" +
+        "CompressedBitsPerPixel|ComponentsConfiguration|ReferenceBlackWhite|WhitePoint|PrimaryChromaticities|NewSubfileType|SubfileType|" +
+        "DNGVersion|DefaultCropSize|PreviewImage.*|AspectFrame|Sensor.*Border|JpgFromRaw",
+)
+
+/** Copies the details of a photo, such as its date, place and camera, to an edited version encoded from scratch. */
+fun copyExif(from: File, to: File) {
+    val old = ExifInterface(from)
+    ExifInterface(to).apply {
+        // ExifInterface has no list of its tags, so proguard-rules.pro keeps these constants.
+        for (field in ExifInterface::class.java.fields) {
+            val tag = if (field.name.startsWith("TAG_")) field.get(null) as String else continue
+            if (!tag.matches(PICTURE_TAGS)) old.getAttribute(tag)?.let { setAttribute(tag, it) }
+        }
+        resetOrientation()
+        saveAttributes()
+    }
+}
