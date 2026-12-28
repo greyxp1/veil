@@ -298,7 +298,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var root: FrameLayout
     private lateinit var toolbar: MaterialToolbar
     private var toolbarDark = false
-    private var actions: FloatingToolbarLayout? = null
+    /** Holds the floating toolbar, and stays in place while that slides in so the snackbar can sit above it. */
+    private var actions: FrameLayout? = null
+    private var snackbar: Snackbar? = null
+
+    /** The topmost of the controls at the bottom of the screen, which the snackbar sits above. */
+    private val bannerAnchor get() = (stack.lastOrNull()?.view as? Viewer)?.playback ?: actions
     private var shownActions: List<Action> = emptyList()
 
     /** Whether the toolbars show over an open photo or video. */
@@ -1899,8 +1904,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     fun toast(text: String, action: String? = null, run: () -> Unit = {}) {
-        Snackbar.make(root, text, if (action == null) Snackbar.LENGTH_SHORT else UNDO_MS).setAnchorView(actions)
-            .setAction(action) { run() }.show()
+        snackbar = Snackbar.make(root, text, if (action == null) Snackbar.LENGTH_SHORT else UNDO_MS).setAction(action) { run() }.apply {
+            setAnchorView(bannerAnchor)
+            isAnchorViewLayoutListenerEnabled = true
+            show()
+        }
     }
 
     private fun count(items: Int) = if (items == 1) "1 item" else "$items items"
@@ -2039,6 +2047,7 @@ class MainActivity : AppCompatActivity() {
             .withEndAction { if (!chrome) toolbar.visibility = View.INVISIBLE }.start()
         showActions(if (chrome) floatingActions() else emptyList(), overMedia, selecting)
         (top.view as? Viewer)?.showControls(chrome)
+        snackbar?.takeIf { it.isShownOrQueued && it.anchorView !== bannerAnchor }?.setAnchorView(bannerAnchor)
         updateBack()
     }
 
@@ -2089,7 +2098,8 @@ class MainActivity : AppCompatActivity() {
         }
         old?.let(root::removeView)
         val inflater = LayoutInflater.from(if (dark) this.dark else this)
-        val bar = inflater.inflate(if (vibrant) R.layout.actions_vibrant else R.layout.actions, root, false) as FloatingToolbarLayout
+        val slot = FrameLayout(this).apply { clipChildren = false }
+        val bar = inflater.inflate(if (vibrant) R.layout.actions_vibrant else R.layout.actions, slot, false) as FloatingToolbarLayout
         val row = bar.findViewById<LinearLayout>(R.id.buttons)
         for (action in list) {
             val layout = if (action.icon == 0) R.layout.button else if (vibrant) R.layout.action_vibrant else R.layout.action
@@ -2104,10 +2114,11 @@ class MainActivity : AppCompatActivity() {
                 setOnClickListener { onMenu(action.id) }
             })
         }
-        root.addView(bar)
+        slot.addView(bar)
+        root.addView(slot, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
         // It keeps clear of the navigation bar by itself, but only once it gets the insets.
         bar.requestApplyInsets()
-        actions = bar
+        actions = slot
         if (!replaced) {
             bar.translationY = dp(160).toFloat()
             bar.spring(R.id.spring_y, DynamicAnimation.TRANSLATION_Y, 0f)

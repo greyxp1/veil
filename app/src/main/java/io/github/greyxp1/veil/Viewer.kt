@@ -304,6 +304,9 @@ class Viewer(private val activity: MainActivity, val source: Source, private var
 
     fun stop() = pages.forEach { it.stop() }
 
+    /** The playback controls while they show. */
+    val playback get() = player.view.takeIf { it.visibility == VISIBLE }
+
     /** Shows or hides the playback controls of an open video. */
     fun showControls(show: Boolean) = player.show(show && !infoOpen && media?.video == true)
 
