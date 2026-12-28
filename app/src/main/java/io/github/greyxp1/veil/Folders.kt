@@ -48,9 +48,11 @@ data class Media(
     val mime: String,
     private val external: Uri? = null,
     val modified: Long = 0,
+    private val generation: Long = 0,
+    val pngRotation: Int = 0,
 ) {
     /** Tells the pictures of a file before and after an edit apart. */
-    val version get() = id to modified
+    val version get() = id to generation
     val video get() = mime.startsWith("video/")
     val uri: Uri
         get() = external ?: ContentUris.withAppendedId(
@@ -96,13 +98,19 @@ fun queryMedia(
     }
     resolver.query(
         MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL),
-        arrayOf("_id", "relative_path", "_display_name", "bucket_id", "datetaken", "date_modified", "mime_type"),
+        arrayOf("_id", "relative_path", "_display_name", "bucket_id", "datetaken", "date_modified", "mime_type", "generation_modified", "orientation"),
         query,
         null,
     )?.use { c ->
         while (c.moveToNext()) {
             val date = if (c.isNull(4)) c.getLong(5) * 1000 else c.getLong(4)
-            rows += Media(c.getLong(0), c.getString(1), c.getString(2).orEmpty(), c.getString(3), date, c.getString(6).orEmpty(), modified = c.getLong(5))
+            val mime = c.getString(6).orEmpty()
+            rows += Media(
+                c.getLong(0), c.getString(1), c.getString(2).orEmpty(), c.getString(3), date, mime,
+                modified = c.getLong(5), generation = c.getLong(7),
+                // Android decodes JPEG and WebP orientation but ignores PNG eXIf.
+                pngRotation = if (mime == "image/png") c.getInt(8) else 0,
+            )
         }
     }
     return rows

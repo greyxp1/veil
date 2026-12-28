@@ -55,45 +55,49 @@ fun writeMetadata(media: Media, file: File, cacheDir: File, old: Metadata, new: 
     val modified = if (new.date != old.date) new.date else file.lastModified()
     when {
         media.video -> setMp4Date(file, new.date)
-        media.writableExif -> rewriteExif(file, cacheDir, old, new)
+        media.writableExif -> rewriteExif(file, cacheDir) { updateMetadata(old, new) }
         else -> patchExifDate(file, new.date)
     }
     if (!file.setLastModified(modified)) throw IOException("Couldn't set the modified time")
 }
 
+private fun ExifInterface.updateMetadata(old: Metadata, new: Metadata) {
+    if (new.date != old.date) {
+        val date = local(new.date)
+        setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, EXIF_DATE.format(date))
+        setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED, EXIF_DATE.format(date))
+        setAttribute(ExifInterface.TAG_OFFSET_TIME_ORIGINAL, EXIF_OFFSET.format(date))
+        setAttribute(ExifInterface.TAG_OFFSET_TIME_DIGITIZED, EXIF_OFFSET.format(date))
+        setAttribute(ExifInterface.TAG_SUBSEC_TIME_ORIGINAL, null)
+        setAttribute(ExifInterface.TAG_SUBSEC_TIME_DIGITIZED, null)
+    }
+    if (new.location != old.location) {
+        val place = new.location
+        if (place != null) {
+            setLatLong(place.first, place.second)
+        } else {
+            for (tag in listOf(
+                ExifInterface.TAG_GPS_LATITUDE,
+                ExifInterface.TAG_GPS_LATITUDE_REF,
+                ExifInterface.TAG_GPS_LONGITUDE,
+                ExifInterface.TAG_GPS_LONGITUDE_REF,
+            )) setAttribute(tag, null)
+        }
+    }
+    if (new.make != old.make) setAttribute(ExifInterface.TAG_MAKE, new.make.ifEmpty { null })
+    if (new.model != old.model) setAttribute(ExifInterface.TAG_MODEL, new.model.ifEmpty { null })
+    if (new.description != old.description) {
+        setAttribute(ExifInterface.TAG_IMAGE_DESCRIPTION, new.description.ifEmpty { null })
+    }
+}
+
 /** Edits a copy first, so a file [ExifInterface] can't rewrite is left untouched. */
-private fun rewriteExif(file: File, cacheDir: File, old: Metadata, new: Metadata) {
+fun rewriteExif(file: File, cacheDir: File, edit: ExifInterface.() -> Unit) {
     val copy = File.createTempFile("exif", null, cacheDir)
     try {
         file.copyTo(copy, overwrite = true)
         ExifInterface(copy).apply {
-            if (new.date != old.date) {
-                val date = local(new.date)
-                setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, EXIF_DATE.format(date))
-                setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED, EXIF_DATE.format(date))
-                setAttribute(ExifInterface.TAG_OFFSET_TIME_ORIGINAL, EXIF_OFFSET.format(date))
-                setAttribute(ExifInterface.TAG_OFFSET_TIME_DIGITIZED, EXIF_OFFSET.format(date))
-                setAttribute(ExifInterface.TAG_SUBSEC_TIME_ORIGINAL, null)
-                setAttribute(ExifInterface.TAG_SUBSEC_TIME_DIGITIZED, null)
-            }
-            if (new.location != old.location) {
-                val place = new.location
-                if (place != null) {
-                    setLatLong(place.first, place.second)
-                } else {
-                    for (tag in listOf(
-                        ExifInterface.TAG_GPS_LATITUDE,
-                        ExifInterface.TAG_GPS_LATITUDE_REF,
-                        ExifInterface.TAG_GPS_LONGITUDE,
-                        ExifInterface.TAG_GPS_LONGITUDE_REF,
-                    )) setAttribute(tag, null)
-                }
-            }
-            if (new.make != old.make) setAttribute(ExifInterface.TAG_MAKE, new.make.ifEmpty { null })
-            if (new.model != old.model) setAttribute(ExifInterface.TAG_MODEL, new.model.ifEmpty { null })
-            if (new.description != old.description) {
-                setAttribute(ExifInterface.TAG_IMAGE_DESCRIPTION, new.description.ifEmpty { null })
-            }
+            edit()
             saveAttributes()
         }
         copy.copyTo(file, overwrite = true)

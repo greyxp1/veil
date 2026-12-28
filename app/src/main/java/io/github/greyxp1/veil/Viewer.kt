@@ -484,7 +484,7 @@ class Viewer(private val activity: MainActivity, val source: Source, private var
 
         val zoomed get() = scale() > base * 1.01f
 
-        private fun scale() = FloatArray(9).also(transform::getValues)[Matrix.MSCALE_X]
+        private fun scale() = transform.mapRadius(1f)
 
         fun bind(item: Media?, active: Boolean) {
             if (item?.uri != media?.uri || item?.version != media?.version) {
@@ -493,9 +493,8 @@ class Viewer(private val activity: MainActivity, val source: Source, private var
                 // An edited file keeps its old picture until the new one loads.
                 if (item?.uri != media?.uri) {
                     image.setImageDrawable(item?.let { activity.thumbs.get(it.version) }?.let { BitmapDrawable(resources, it) })
-                    fit()
+                    fit(item)
                 }
-                media = item
                 if (item != null) load(item)
             }
             media = item
@@ -556,13 +555,15 @@ class Viewer(private val activity: MainActivity, val source: Source, private var
             image.visibility = VISIBLE
         }
 
-        fun fit() {
+        fun fit(item: Media? = media) {
             val d = image.drawable
             transform.reset()
             if (d != null && width > 0 && d.intrinsicWidth > 0 && d.intrinsicHeight > 0) {
-                base = min(width / d.intrinsicWidth.toFloat(), height / d.intrinsicHeight.toFloat())
-                transform.setScale(base, base)
-                transform.postTranslate((width - d.intrinsicWidth * base) / 2, (height - d.intrinsicHeight * base) / 2)
+                transform.setRotate(item?.pngRotation?.toFloat() ?: 0f)
+                val bounds = RectF(0f, 0f, d.intrinsicWidth.toFloat(), d.intrinsicHeight.toFloat()).also(transform::mapRect)
+                base = min(width / bounds.width(), height / bounds.height())
+                transform.postScale(base, base)
+                transform.postTranslate(width / 2f - bounds.centerX() * base, height / 2f - bounds.centerY() * base)
             }
             image.imageMatrix = transform
         }

@@ -3499,6 +3499,7 @@ class MainActivity : AppCompatActivity() {
                 image.animate().cancel()
                 image.alpha = 1f
                 image.scaleType = ImageView.ScaleType.CENTER
+                image.rotation = 0f
                 image.imageTintList = ColorStateList.valueOf(color(M.attr.colorOnSurfaceVariant))
                 image.setImageResource(if (folder === hiddenEntry) R.drawable.ic_lock else R.drawable.ic_folder)
                 return
@@ -3508,6 +3509,7 @@ class MainActivity : AppCompatActivity() {
             signal?.cancel()
             image.animate().cancel()
             image.scaleType = ImageView.ScaleType.CENTER_CROP
+            image.rotation = item.pngRotation.toFloat()
             image.imageTintList = null
             val cached = thumbs.get(item.version)
             image.alpha = 1f
