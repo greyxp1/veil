@@ -7,8 +7,9 @@ The module hooks MediaProvider (`com.google.android.providers.media.module`) and
 ## Setup
 
 1. Build with `nix-shell --run './gradlew assembleRelease'` and install `app/build/outputs/apk/release/app-release.apk`.
-2. Enable the module for MediaProvider in Vector, or as root run `/data/adb/lspd/cli modules enable io.github.greyxp1.veil` and `/data/adb/lspd/cli scope set io.github.greyxp1.veil com.google.android.providers.media.module/0`.
+2. Enable the module for MediaProvider in Vector, or as root run `/data/adb/lspd/cli modules enable io.github.greyxp1.veil` and `/data/adb/lspd/cli scope add io.github.greyxp1.veil com.google.android.providers.media.module/0`.
 3. Restart MediaProvider or reboot. Killing MediaProvider also restarts apps that have storage open.
+   To open the gallery thumbnail in Veil from an unlocked Pixel Camera, also enable Veil for Pixel Camera (`com.google.android.GoogleCamera`) in Vector and restart Camera.
 4. Open Veil and allow all files access, which lets it move and delete media without asking each time. As root, `appops set --uid io.github.greyxp1.veil MANAGE_EXTERNAL_STORAGE allow` does the same.
 
 ## Gallery

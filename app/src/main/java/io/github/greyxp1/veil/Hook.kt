@@ -49,7 +49,7 @@ private fun log(msg: String, t: Throwable? = null) {
     t?.let(XposedBridge::log)
 }
 
-/** Every callback runs in MediaProvider, so any failure leaves the stock behaviour untouched. */
+/** Callbacks run in the host app, so any failure leaves the stock behaviour untouched. */
 private inline fun guard(what: String, block: () -> Unit) {
     try {
         block()
@@ -162,6 +162,10 @@ private object Store {
 
 class Hook : IXposedHookLoadPackage {
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
+        if (lpparam.packageName == "com.google.android.GoogleCamera") {
+            guard("camera review") { hookCamera(lpparam.classLoader) }
+            return
+        }
         if (lpparam.packageName == PHOTOPICKER_PKG) {
             guard("photopicker handoff") { hookPhotopicker(lpparam.classLoader) }
             return
@@ -176,6 +180,30 @@ class Hook : IXposedHookLoadPackage {
                 override fun afterHookedMethod(param: MethodHookParam) = guard("screen watch") { Store.watch(param.thisObject as Application) }
             })
         }
+    }
+
+    // Pixel Camera 11.3 checks for Google Photos before it even builds the review intent.
+    private fun hookCamera(cl: ClassLoader) {
+        XposedHelpers.findAndHookMethod("mbw", cl, "b", "j\$.util.Optional", object : XC_MethodHook() {
+            override fun beforeHookedMethod(param: MethodHookParam) = guard("camera review") {
+                val launcher = param.thisObject
+                val secure = XposedHelpers.getObjectField(launcher, "b")
+                if (XposedHelpers.callMethod(secure, "a") as Boolean) return@guard
+                val provider = XposedHelpers.getObjectField(launcher, "c")
+                val filmstrip = XposedHelpers.callMethod(provider, "a") as Iterable<*>
+                val first = filmstrip.firstOrNull() ?: return@guard
+                val item = XposedHelpers.callMethod(first, "a")
+                val uri = XposedHelpers.callMethod(item, "c") as Uri
+                if (uri.authority != MediaStore.AUTHORITY) return@guard
+                val activity = XposedHelpers.getObjectField(launcher, "h") as Activity
+                activity.startActivity(
+                    Intent(Intent.ACTION_VIEW, uri)
+                        .setClassName("io.github.greyxp1.veil", "io.github.greyxp1.veil.MainActivity")
+                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION),
+                )
+                param.result = null
+            }
+        })
     }
 
     /** Hands off system Photo Picker launches to Veil, then returns standard picker URIs or MediaGrants. */

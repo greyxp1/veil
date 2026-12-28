@@ -3,5 +3,6 @@
     <string-array name="scope">
         <item>com.google.android.providers.media.module</item>
         <item>com.google.android.photopicker</item>
+        <item>com.google.android.GoogleCamera</item>
     </string-array>
 </resources>
