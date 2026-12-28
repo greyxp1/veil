@@ -47,8 +47,7 @@ fun readMetadata(media: Media, file: File): Metadata {
 }
 
 /**
- * Writes everything but the name to [file]. The modified time follows a changed date, since MediaStore dates files
- * without an embedded one by it, and otherwise stays as it was so the file keeps its place in the timeline.
+ * Writes everything but the name and preserves the modified time unless the date was explicitly edited.
  */
 fun writeMetadata(media: Media, file: File, cacheDir: File, old: Metadata, new: Metadata) {
     if (new.copy(name = old.name) == old) return
@@ -100,7 +99,7 @@ fun rewriteExif(file: File, cacheDir: File, edit: ExifInterface.() -> Unit) {
             edit()
             saveAttributes()
         }
-        copy.copyTo(file, overwrite = true)
+        copy.writeInto(file)
     } finally {
         copy.delete()
     }

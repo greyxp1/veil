@@ -1048,8 +1048,8 @@ class MainActivity : AppCompatActivity() {
                 }
                 val replacing = replace && media.id >= 0 && target.exists()
                 if (replacing) versions.keep(media.id, target)
-                if (!tmp.renameTo(target)) {
-                    tmp.copyTo(target, overwrite = true)
+                if (replacing || !tmp.renameTo(target)) {
+                    tmp.writeInto(target)
                     tmp.delete()
                 }
                 val latch = CountDownLatch(1)
@@ -1090,7 +1090,7 @@ class MainActivity : AppCompatActivity() {
         runCatching {
             contentResolver.query(
                 media.uri,
-                arrayOf("_display_name", "_size", "width", "height", "duration", "datetaken", "date_modified", "mime_type"),
+                arrayOf("_display_name", "_size", "width", "height", "duration", "datetaken", "date_added", "mime_type"),
                 null,
                 null,
                 null,
@@ -1101,7 +1101,7 @@ class MainActivity : AppCompatActivity() {
                     if (!c.isNull(2)) width = c.getInt(2)
                     if (!c.isNull(3)) height = c.getInt(3)
                     if (!c.isNull(4)) duration = c.getLong(4)
-                    val dt = if (!c.isNull(5)) c.getLong(5) else if (!c.isNull(6)) c.getLong(6) * 1000L else 0L
+                    val dt = c.getLong(5).takeIf { it > 0 } ?: (c.getLong(6) * 1000L)
                     if (dt > 0) taken = dt
                     c.getString(7)?.takeIf { it.isNotEmpty() }?.let { mime = it }
                 }

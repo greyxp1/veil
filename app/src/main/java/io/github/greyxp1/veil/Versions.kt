@@ -5,8 +5,6 @@ import android.provider.MediaStore
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption
 
 private const val KEEP_MS = 30L * 24 * 60 * 60_000
 
@@ -45,21 +43,8 @@ class Versions(context: Context) {
         dropUnchanged(id, file)
         val copy = list(id).lastOrNull() ?: return null
         val parent = file.parentFile ?: throw IOException("No parent directory for $file")
-        val ext = file.extension.takeIf { it.isNotEmpty() && it.length <= 16 && it.all(Char::isLetterOrDigit) }
-        val staged = File.createTempFile(".veil_undo_", if (ext != null) ".$ext" else ".tmp", parent)
-        try {
-            copy.inputStream().use { input ->
-                FileOutputStream(staged).use { output ->
-                    input.copyTo(output)
-                    output.fd.sync()
-                }
-            }
-            staged.setLastModified(copy.lastModified())
-            Files.move(staged.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
-        } catch (t: Throwable) {
-            staged.delete()
-            throw t
-        }
+        copy.writeInto(file)
+        file.setLastModified(copy.lastModified())
         val target = File(parent, original(copy))
         val named = if (target == file || target.exists() || !file.renameTo(target)) file else target
         copy.delete()
@@ -94,6 +79,16 @@ class Versions(context: Context) {
                     if (byte < 0) return true
                 }
             }
+        }
+    }
+}
+
+/** Replacing the file resets MediaStore date_added. Keep the original inode and the backup until sync succeeds. */
+fun File.writeInto(target: File) {
+    inputStream().use { input ->
+        FileOutputStream(target).use { output ->
+            input.copyTo(output)
+            output.fd.sync()
         }
     }
 }

@@ -88,7 +88,7 @@ fun queryMedia(
     val query = Bundle().apply {
         putString(ContentResolver.QUERY_ARG_SQL_SELECTION, selection)
         putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, args)
-        putString(ContentResolver.QUERY_ARG_SQL_SORT_ORDER, "COALESCE(datetaken, date_modified * 1000) DESC, _id DESC")
+        putString(ContentResolver.QUERY_ARG_SQL_SORT_ORDER, "COALESCE(NULLIF(datetaken, 0), date_added * 1000) DESC, _id DESC")
         if (trashedOnly) {
             putInt(MediaStore.QUERY_ARG_MATCH_TRASHED, MediaStore.MATCH_ONLY)
         }
@@ -98,12 +98,12 @@ fun queryMedia(
     }
     resolver.query(
         MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL),
-        arrayOf("_id", "relative_path", "_display_name", "bucket_id", "datetaken", "date_modified", "mime_type", "generation_modified", "orientation"),
+        arrayOf("_id", "relative_path", "_display_name", "bucket_id", "datetaken", "date_modified", "mime_type", "generation_modified", "orientation", "date_added"),
         query,
         null,
     )?.use { c ->
         while (c.moveToNext()) {
-            val date = if (c.isNull(4)) c.getLong(5) * 1000 else c.getLong(4)
+            val date = c.getLong(4).takeIf { it > 0 } ?: (c.getLong(9) * 1000)
             val mime = c.getString(6).orEmpty()
             rows += Media(
                 c.getLong(0), c.getString(1), c.getString(2).orEmpty(), c.getString(3), date, mime,
