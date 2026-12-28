@@ -158,7 +158,7 @@ private const val EMPTY_TRASH = 21
 private const val PICK_DONE = 22
 private const val PICK_TOGGLE = 23
 private const val VIDEO_SAVE = 24
-private const val VIDEO_REPLACE = 25
+private const val VIDEO_COPY = 25
 private const val UNDO_EDIT = 26
 private const val SIMILAR = 27
 private const val PHOTO_UNDO = 28
@@ -1100,7 +1100,7 @@ class MainActivity : AppCompatActivity() {
                     Log.e("Veil", "Saving $kind failed", err)
                     toast("Couldn't save $kind")
                 } else {
-                    toast(if (replace) "${if (media.video) "Replaced" else "Saved"} $kind" else "Saved ${target.name}")
+                    toast(if (replace) "Saved $kind" else "Saved ${target.name}")
                     if (stack.lastOrNull()?.view === editor) pop()
                     showEdit()
                 }
@@ -2260,7 +2260,7 @@ class MainActivity : AppCompatActivity() {
             }
             is VideoEditor -> {
                 menu.add(0, VIDEO_SAVE, 0, "Save").setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
-                if (view.media.path.isNotEmpty()) menu.add(0, VIDEO_REPLACE, 0, "Replace original")
+                if (view.media.id >= 0) menu.add(0, VIDEO_COPY, 0, "Save a copy")
             }
             is SearchScreen -> addUndo(menu)
         }
@@ -2276,8 +2276,7 @@ class MainActivity : AppCompatActivity() {
         when (id) {
             SEARCH -> openSearch()
             PICK_TOGGLE -> (stack.lastOrNull()?.view as? Viewer)?.media?.let(::togglePick)
-            VIDEO_SAVE -> (stack.lastOrNull()?.view as? VideoEditor)?.let { saveVideo(it, replace = false) }
-            VIDEO_REPLACE -> (stack.lastOrNull()?.view as? VideoEditor)?.let { saveVideo(it, replace = true) }
+            VIDEO_SAVE, VIDEO_COPY -> (stack.last().view as? VideoEditor)?.let { saveVideo(it, replace = id == VIDEO_SAVE && it.media.id >= 0) }
             PICK_DONE -> {
                 val viewer = stack.lastOrNull()?.view as? Viewer
                 if (!pickMulti && viewer?.media != null) finishPick(listOf(viewer.media!!))
